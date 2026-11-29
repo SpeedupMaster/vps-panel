@@ -81,6 +81,7 @@ func (a *API) Router() *gin.Engine {
 	authed.DELETE("/account/sessions/:sid", a.kickSession)
 
 	authed.GET("/overview", a.overview)
+	authed.GET("/overview/sparklines", a.overviewSparklines)
 	authed.GET("/servers", a.listServers)
 	authed.POST("/servers", a.createServer)
 	authed.GET("/servers/:id", a.getServer)

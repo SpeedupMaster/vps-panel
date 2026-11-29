@@ -29,6 +29,8 @@ import { api } from './api'
  * @property {Record<string, any>} [switches]
  * @property {Record<string, any>} [latest]
  * @property {Record<string, any>} [usage]
+ * @property {number} [backhaul_ms]
+ * @property {Record<string, { avg: number, loss: number, jitter: number, ts: number }>} [backhaul]
  */
 
 /**
@@ -170,6 +172,12 @@ function applyEvent(t, d) {
     if (d.status) { s.status = d.status; s.online = d.status === 'online' }
     if (d.blocked !== undefined) s.blocked = d.blocked
     if (d.system) s.system = d.system
+  } else if (t === 'probe' && d.kind === 'backhaul') {
+    const s = state.servers.find((x) => x.id === d.server_id)
+    if (s) {
+      if (d.backhaul) s.backhaul = d.backhaul
+      if (d.backhaul_ms !== undefined) s.backhaul_ms = d.backhaul_ms
+    }
   } else if (t === 'alert') {
     refreshAlertCount()
   }

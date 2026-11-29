@@ -15,36 +15,39 @@ import (
 
 type serverView struct {
 	*store.Server
-	System     any           `json:"system"`
-	Switches   any           `json:"switches"`
-	Latest     any           `json:"latest"`
-	Online     bool          `json:"online"`
-	Roles      []string      `json:"roles"`
-	Usage      service.Usage `json:"usage"`
-	Monthly    float64       `json:"monthly_cost"`
-	BackhaulMs float64       `json:"backhaul_ms,omitempty"`
+	System     any                            `json:"system"`
+	Switches   any                            `json:"switches"`
+	Latest     any                            `json:"latest"`
+	Online     bool                           `json:"online"`
+	Roles      []string                       `json:"roles"`
+	Usage      service.Usage                  `json:"usage"`
+	Monthly    float64                        `json:"monthly_cost"`
+	BackhaulMs float64                        `json:"backhaul_ms,omitempty"`
+	Backhaul   map[string]service.CarrierStat `json:"backhaul,omitempty"`
 }
 
-func (a *API) viewWith(sv *store.Server, roles []string, usage service.Usage) serverView {
+func (a *API) viewWith(sv *store.Server, roles []string, usage service.Usage, backhaul map[string]service.CarrierStat) serverView {
 	return serverView{
 		Server: sv, System: service.SystemInfo(sv), Switches: service.Switches(sv),
 		Latest: a.P.Latest(sv.ID), Online: a.P.Hub.Online(sv.ID), Roles: roles,
 		Usage: usage, Monthly: service.MonthlyCost(sv), BackhaulMs: a.P.BackhaulAvg(sv.ID),
+		Backhaul: backhaul,
 	}
 }
 
 func (a *API) view(sv *store.Server) serverView {
-	return a.viewWith(sv, a.P.Roles(sv), a.P.CycleUsage(sv))
+	return a.viewWith(sv, a.P.Roles(sv), a.P.CycleUsage(sv), a.P.BackhaulByCarrierFor(sv.ID))
 }
 
 func (a *API) listServers(c *gin.Context) {
 	svs := a.P.ListServers()
 	rolesBy := a.P.RolesMap(svs)
 	usageBy := a.P.CycleUsageMap(svs)
+	bhBy := a.P.BackhaulByCarrier()
 	out := make([]serverView, 0, len(svs))
 	for i := range svs {
 		sv := &svs[i]
-		out = append(out, a.viewWith(sv, rolesBy[sv.ID], usageBy[sv.ID]))
+		out = append(out, a.viewWith(sv, rolesBy[sv.ID], usageBy[sv.ID], bhBy[sv.ID]))
 	}
 	ok(c, out)
 }
@@ -167,13 +170,20 @@ func (a *API) overview(c *gin.Context) {
 	}
 	sort.Slice(shares, func(i, j int) bool { return shares[i].Used > shares[j].Used })
 	sort.Slice(exp, func(i, j int) bool { return exp[i].At.Before(exp[j].At) })
-	firing, recent := a.P.AlertOverview(6)
+	alerts := a.P.AlertOverview(6)
 	ok(c, gin.H{
 		"total": len(svs), "online": online, "nodes": nodes, "probes": probes,
 		"monthly_cost": monthly, "currency": a.P.St.Get("currency", "USD"),
 		"traffic_up": upMonth, "traffic_down": downMonth,
-		"expiring": exp, "alerts_firing": firing, "recent_alerts": recent, "traffic_share": shares,
+		"expiring": exp, "alerts_firing": alerts.Firing,
+		"alerts_critical": alerts.Critical, "alerts_warning": alerts.Warning,
+		"firing_by_server": alerts.FiringByServer,
+		"recent_alerts": alerts.Recent, "traffic_share": shares,
 	})
+}
+
+func (a *API) overviewSparklines(c *gin.Context) {
+	ok(c, a.P.OverviewSparklines())
 }
 
 // serverTraffic: NIC daily series plus this cycle's per-route and landing-user totals.

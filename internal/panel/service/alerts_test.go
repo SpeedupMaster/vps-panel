@@ -154,3 +154,63 @@ func TestAlertEngineRuleCacheAndInvalidation(t *testing.T) {
 		t.Fatalf("stale cache after DB update: got %+v", rs2)
 	}
 }
+
+func TestAlertOverviewCountsBeyondLimit(t *testing.T) {
+	p := newTestPanel(t)
+	s1 := addNode(t, p, "US-1", "US", "1.1.1.1", true, false)
+	s2 := addNode(t, p, "US-2", "US", "2.2.2.2", true, false)
+	base := time.Now().Add(-time.Hour)
+	// Create 3 firing alerts (1 critical on s1, 2 warnings: one on s1, one on s2)
+	// followed by 6 newer info notifications that push the firing alerts past limit=6.
+	p.St.DB.Create(&store.AlertEvent{ServerID: s1.ID, Kind: "offline", Key: "k1", Severity: "critical", Status: "firing", Text: "c1", StartedAt: base})
+	p.St.DB.Create(&store.AlertEvent{ServerID: s1.ID, Kind: "backhaul_latency", Key: "k2", Severity: "warning", Status: "firing", Text: "w1", StartedAt: base.Add(time.Minute)})
+	p.St.DB.Create(&store.AlertEvent{ServerID: s2.ID, Kind: "backhaul_latency", Key: "k3", Severity: "warning", Status: "firing", Text: "w2", StartedAt: base.Add(2 * time.Minute)})
+	for i := 0; i < 6; i++ {
+		p.St.DB.Create(&store.AlertEvent{ServerID: s2.ID, Kind: "sub_pull", Key: "info", Severity: "info", Status: "info", Text: "info", StartedAt: base.Add(time.Duration(10+i) * time.Minute)})
+	}
+
+	sum := p.AlertOverview(6)
+	if sum.Firing != 3 || sum.Critical != 1 || sum.Warning != 2 {
+		t.Fatalf("counts = firing:%d critical:%d warning:%d, want 3/1/2", sum.Firing, sum.Critical, sum.Warning)
+	}
+	if sum.FiringByServer[s1.ID] != 2 || sum.FiringByServer[s2.ID] != 1 {
+		t.Fatalf("firing_by_server = %+v", sum.FiringByServer)
+	}
+	if len(sum.Recent) != 6 {
+		t.Fatalf("recent len = %d, want 6", len(sum.Recent))
+	}
+}
+
+func TestBackhaulByCarrier(t *testing.T) {
+	p := newTestPanel(t)
+	s1 := addNode(t, p, "US-1", "US", "1.1.1.1", true, false)
+	// Ensure targets exist with known carriers.
+	p.St.DB.Save(&store.ProbeTarget{ID: "ct-1", Source: "custom", Carrier: "telecom", Name: "CT1", Type: "tcp", Host: "1.1.1.1", Port: 80, Enabled: true})
+	p.St.DB.Save(&store.ProbeTarget{ID: "ct-2", Source: "custom", Carrier: "telecom", Name: "CT2", Type: "tcp", Host: "1.1.1.2", Port: 80, Enabled: true})
+	p.St.DB.Save(&store.ProbeTarget{ID: "cu-1", Source: "custom", Carrier: "unicom", Name: "CU1", Type: "tcp", Host: "2.2.2.2", Port: 80, Enabled: true})
+	p.St.DB.Save(&store.ProbeTarget{ID: "cm-1", Source: "custom", Carrier: "mobile", Name: "CM1", Type: "tcp", Host: "3.3.3.3", Port: 80, Enabled: true})
+
+	now := time.Now().Unix()
+	p.ingestProbe(s1.ID, &proto.ProbeResult{
+		TS:   now,
+		Kind: "backhaul",
+		Samples: []proto.ProbeSample{
+			{Target: "ct-1", Avg: 140, Jitter: 2, Loss: 0},
+			{Target: "ct-2", Avg: 160, Jitter: 4, Loss: 0.1}, // 10%
+			{Target: "cu-1", Avg: -1, Jitter: 0, Loss: 1},    // 100% timeout
+			{Target: "cm-1", Avg: 185, Jitter: 5, Loss: 0},
+		},
+	})
+
+	all := p.BackhaulByCarrier()
+	m := all[s1.ID]
+	if m["telecom"].Avg != 150 || m["telecom"].Loss != 5 || m["telecom"].Jitter != 3 {
+		t.Fatalf("telecom = %+v", m["telecom"])
+	}
+	if m["unicom"].Avg != -1 || m["unicom"].Loss != 100 {
+		t.Fatalf("unicom = %+v", m["unicom"])
+	}
+	if m["mobile"].Avg != 185 || m["mobile"].Loss != 0 {
+		t.Fatalf("mobile = %+v", m["mobile"])
+	}
+}

@@ -96,7 +96,14 @@ func (p *Panel) ingestProbe(serverID uint, r *proto.ProbeResult) {
 	case "segment":
 		p.evalSegments(serverID, r)
 	}
-	p.Bus.Publish("probe", map[string]any{"server_id": serverID, "kind": r.Kind, "ts": r.TS})
+	payload := map[string]any{"server_id": serverID, "kind": r.Kind, "ts": r.TS}
+	if r.Kind == "backhaul" {
+		payload["backhaul_ms"] = p.backhaulAvg(serverID)
+		if bh := p.BackhaulByCarrierFor(serverID); len(bh) > 0 {
+			payload["backhaul"] = bh
+		}
+	}
+	p.Bus.Publish("probe", payload)
 }
 
 func (p *Panel) evalBackhaul(serverID uint, r *proto.ProbeResult) {
@@ -283,6 +290,105 @@ type ProbeCell struct {
 	Loss     float64 `json:"loss"`
 	Jitter   float64 `json:"jitter"`
 	TS       int64   `json:"ts"`
+}
+
+// CarrierStat summarizes the latest backhaul probe samples for one domestic carrier.
+type CarrierStat struct {
+	Avg    float64 `json:"avg"`    // ms, -1 when all samples timed out
+	Loss   float64 `json:"loss"`   // 0..100 percent
+	Jitter float64 `json:"jitter"` // ms
+	TS     int64   `json:"ts"`
+}
+
+func aggregateCarrierSamples(samples map[string]proto.ProbeSample, tsMap map[string]int64, carrierByTarget map[string]string) map[string]CarrierStat {
+	type acc struct {
+		sumAvg, sumLoss, sumJitter float64
+		totalN, okN                int
+		maxTS                      int64
+	}
+	by := map[string]*acc{}
+	for t, s := range samples {
+		if targetKind(t) != "backhaul" {
+			continue
+		}
+		cr := carrierByTarget[t]
+		if cr == "" {
+			continue
+		}
+		a := by[cr]
+		if a == nil {
+			a = &acc{}
+			by[cr] = a
+		}
+		a.totalN++
+		a.sumLoss += s.Loss
+		if s.Loss < 100 && s.Avg > 0 {
+			a.okN++
+			a.sumAvg += s.Avg
+			a.sumJitter += s.Jitter
+		}
+		if ts := tsMap[t]; ts > a.maxTS {
+			a.maxTS = ts
+		}
+	}
+	if len(by) == 0 {
+		return nil
+	}
+	out := make(map[string]CarrierStat, len(by))
+	for cr, a := range by {
+		st := CarrierStat{
+			Avg:  -1,
+			Loss: math.Round(a.sumLoss/float64(a.totalN)*10) / 10,
+			TS:   a.maxTS,
+		}
+		if a.okN > 0 {
+			st.Avg = math.Round(a.sumAvg/float64(a.okN)*10) / 10
+			st.Jitter = math.Round(a.sumJitter/float64(a.okN)*10) / 10
+		}
+		out[cr] = st
+	}
+	return out
+}
+
+func (p *Panel) backhaulCarrierMap() map[string]string {
+	targets := p.ListProbeTargets("")
+	m := make(map[string]string, len(targets))
+	for _, t := range targets {
+		if t.Carrier != "" {
+			m[t.ID] = t.Carrier
+		}
+	}
+	return m
+}
+
+// BackhaulByCarrier returns per-server latest backhaul latency/loss grouped by carrier.
+func (p *Panel) BackhaulByCarrier() map[uint]map[string]CarrierStat {
+	carrierByTarget := p.backhaulCarrierMap()
+	if len(carrierByTarget) == 0 {
+		return nil
+	}
+	ps := p.probeStore()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	out := make(map[uint]map[string]CarrierStat, len(ps.latest))
+	for sid, m := range ps.latest {
+		if agg := aggregateCarrierSamples(m, ps.latestTS[sid], carrierByTarget); len(agg) > 0 {
+			out[sid] = agg
+		}
+	}
+	return out
+}
+
+// BackhaulByCarrierFor returns one server's latest backhaul latency/loss grouped by carrier.
+func (p *Panel) BackhaulByCarrierFor(serverID uint) map[string]CarrierStat {
+	carrierByTarget := p.backhaulCarrierMap()
+	if len(carrierByTarget) == 0 {
+		return nil
+	}
+	ps := p.probeStore()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return aggregateCarrierSamples(ps.latest[serverID], ps.latestTS[serverID], carrierByTarget)
 }
 
 // ProbeMatrix returns the latest sample of every server × target of a kind.

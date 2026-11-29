@@ -137,16 +137,42 @@ func (p *Panel) SilenceAlertEvent(id uint, minutes int) (time.Time, error) {
 	return to, nil
 }
 
-func (p *Panel) AlertOverview(limit int) (int64, []store.AlertEvent) {
+// AlertSummary holds overview alert counters and recent alert rows.
+type AlertSummary struct {
+	Firing         int64
+	Critical       int64
+	Warning        int64
+	FiringByServer map[uint]int
+	Recent         []store.AlertEvent
+}
+
+func (p *Panel) AlertOverview(limit int) AlertSummary {
 	if limit <= 0 {
 		limit = 6
 	}
 	db := p.St.R()
-	var firing int64
-	db.Model(&store.AlertEvent{}).Where("status = ?", "firing").Count(&firing)
-	var recent []store.AlertEvent
-	db.Order("started_at desc").Limit(limit).Find(&recent)
-	return firing, recent
+	var active []struct {
+		ServerID uint
+		Severity string
+	}
+	db.Model(&store.AlertEvent{}).Select("server_id, severity").Where("status = ?", "firing").Find(&active)
+	out := AlertSummary{
+		Firing:         int64(len(active)),
+		FiringByServer: map[uint]int{},
+	}
+	for _, a := range active {
+		switch a.Severity {
+		case "critical":
+			out.Critical++
+		case "warning":
+			out.Warning++
+		}
+		if a.ServerID > 0 {
+			out.FiringByServer[a.ServerID]++
+		}
+	}
+	db.Order("started_at desc").Limit(limit).Find(&out.Recent)
+	return out
 }
 
 func (p *Panel) ListNotifyChannels() []store.NotifyChannel {

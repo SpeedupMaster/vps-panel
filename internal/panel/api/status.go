@@ -84,23 +84,9 @@ func (a *API) statusPage(c *gin.Context) {
 	svs := a.P.ListStatusServers(a.P.St.Get("status_servers", ""))
 
 	showLat := a.P.St.GetBool("status_show_latency", true)
-	lat := map[uint]map[string][]service.ProbeCell{}
+	var lat map[uint]map[string]service.CarrierStat
 	if showLat {
-		targets := a.P.ListProbeTargets("")
-		carrier := map[string]string{}
-		for _, t := range targets {
-			carrier[t.ID] = t.Carrier
-		}
-		for _, cell := range a.P.ProbeMatrix("backhaul") {
-			cr := carrier[cell.Target]
-			if cr == "" {
-				continue
-			}
-			if lat[cell.ServerID] == nil {
-				lat[cell.ServerID] = map[string][]service.ProbeCell{}
-			}
-			lat[cell.ServerID][cr] = append(lat[cell.ServerID][cr], cell)
-		}
+		lat = a.P.BackhaulByCarrier()
 	}
 
 	rows := make([]statusRow, 0, len(svs))
@@ -123,22 +109,13 @@ func (a *API) statusPage(c *gin.Context) {
 			row.Uptime = humanUptime(time.Duration(m.Uptime) * time.Second)
 		}
 		for _, cr := range []struct{ id, label string }{{"telecom", "电信"}, {"unicom", "联通"}, {"mobile", "移动"}} {
-			cells := lat[sv.ID][cr.id]
-			if len(cells) == 0 {
+			st, ok := lat[sv.ID][cr.id]
+			if !ok {
 				continue
 			}
-			var sum, loss float64
-			n := 0
-			for _, c := range cells {
-				loss += c.Loss
-				if c.Loss < 100 && c.Avg > 0 {
-					sum += c.Avg
-					n++
-				}
-			}
-			l := statusLat{Carrier: cr.label, MS: -1, Loss: int(math.Round(loss / float64(len(cells))))}
-			if n > 0 {
-				l.MS = int(math.Round(sum / float64(n)))
+			l := statusLat{Carrier: cr.label, MS: -1, Loss: int(math.Round(st.Loss))}
+			if st.Avg > 0 {
+				l.MS = int(math.Round(st.Avg))
 			}
 			row.Latency = append(row.Latency, l)
 		}
