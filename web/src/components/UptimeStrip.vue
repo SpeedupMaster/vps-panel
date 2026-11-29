@@ -62,7 +62,7 @@ const pctTone = computed(() => {
 <style scoped>
 .ustrip-wrap { display: inline-flex; align-items: center; gap: 6px; }
 .ustrip { display: inline-flex; align-items: center; gap: 2px; }
-.ustrip-wrap.compact .ustrip { gap: 1.5px; }
+.ustrip-wrap.compact .ustrip { gap: 1px; }
 .ubar {
   width: 4px;
   height: 13px;
@@ -70,7 +70,7 @@ const pctTone = computed(() => {
   background: #eef0f2;
   transition: transform .1s ease;
 }
-.ustrip-wrap.compact .ubar { width: 3px; height: 9px; border-radius: 1px; }
+.ustrip-wrap.compact .ubar { width: 2.5px; height: 9px; border-radius: 1px; }
 .ubar:hover { transform: scaleY(1.22); }
 .ubar.none { background: #eceef2; }
 .ubar.ok { background: #1a9d5b; }

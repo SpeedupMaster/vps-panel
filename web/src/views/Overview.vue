@@ -99,6 +99,7 @@ const sorts = [
   { label: '实时网速', value: 'net' },
   { label: 'CPU 占用', value: 'cpu' },
   { label: '内存占用', value: 'mem' },
+  { label: '磁盘占用', value: 'disk' },
   { label: '本周期流量', value: 'traffic' },
   { label: '名称', value: 'name' },
 ]
@@ -287,11 +288,16 @@ function nodeTitle(s) {
   if (s.expire_at) lines.push(`到期: ${date(s.expire_at)}`)
   return lines.join('\n')
 }
-function memTitle(s) {
-  if (!s.online || !s.system?.mem_total) return ''
-  let t = `内存 ${bytes(s.latest?.mem_used)} / ${bytes(s.system.mem_total)}`
-  if (s.system.swap_total) t += `\nSwap ${bytes(s.latest?.swap_used)} / ${bytes(s.system.swap_total)}`
-  return t
+function memDiskTitle(s) {
+  const lines = []
+  if (s.online && s.system?.mem_total) {
+    lines.push(`内存 ${bytes(s.latest?.mem_used)} / ${bytes(s.system.mem_total)} (${pct(memPct(s))})`)
+    if (s.system.swap_total) lines.push(`Swap ${bytes(s.latest?.swap_used)} / ${bytes(s.system.swap_total)}`)
+  }
+  if (s.system?.disk_total) {
+    lines.push(`磁盘 ${bytes(s.latest?.disk_used)} / ${bytes(s.system.disk_total)} (${pct(diskPct(s))})`)
+  }
+  return lines.join('\n')
 }
 function backhaulTitle(s) {
   const cs = carrierList(s)
@@ -407,9 +413,9 @@ async function ackAlert(a) {
             异常<span v-if="issueCount" class="seg-cnt">{{ issueCount }}</span>
           </button>
         </div>
-        <n-input v-model:value="q" placeholder="搜索" clearable class="only-mobile" style="width: 120px" />
-        <n-select v-model:value="group" :options="groups" aria-label="分组" style="width: 126px" />
-        <n-select :value="sortBy" :options="sorts" aria-label="排序" style="width: 118px" @update:value="onSortSelect" />
+        <n-input v-model:value="q" placeholder="搜索" clearable class="only-mobile" style="width: 112px" />
+        <n-select v-model:value="group" :options="groups" aria-label="分组" size="small" style="width: 108px" />
+        <n-select :value="sortBy" :options="sorts" aria-label="排序" size="small" style="width: 108px" @update:value="onSortSelect" />
         <div class="seg hide-mobile" role="group" aria-label="视图切换">
           <button type="button" :class="{ on: viewMode === 'table' }" :aria-pressed="viewMode === 'table'" title="表格视图" @click="viewMode = 'table'">表格</button>
           <button type="button" :class="{ on: viewMode === 'cards' }" :aria-pressed="viewMode === 'cards'" title="探针卡片视图" @click="viewMode = 'cards'">卡片</button>
@@ -431,14 +437,13 @@ async function ackAlert(a) {
               <thead>
                 <tr>
                   <th class="sortable" @click="setSort('name')">节点<span v-if="sortBy === 'name'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
-                  <th class="sortable" @click="setSort('status')">状态 / 运行<span v-if="sortBy === 'status'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
+                  <th class="sortable" @click="setSort('status')">状态 / 24h<span v-if="sortBy === 'status'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
                   <th class="sortable" @click="setSort('cpu')">CPU / 负载<span v-if="sortBy === 'cpu'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
-                  <th class="sortable" @click="setSort('mem')">内存<span v-if="sortBy === 'mem'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
-                  <th class="sortable" @click="setSort('disk')">磁盘<span v-if="sortBy === 'disk'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
+                  <th class="sortable" @click="setSort('mem')">内存 / 磁盘<span v-if="sortBy === 'mem'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
                   <th class="sortable" @click="setSort('net')">实时网速<span v-if="sortBy === 'net'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
                   <th class="sortable" @click="setSort('latency')">三网回程<span v-if="sortBy === 'latency'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
                   <th class="sortable" @click="setSort('traffic')">本周期流量<span v-if="sortBy === 'traffic'" class="s-arr">{{ sortDir === 'asc' ? '▲' : '▼' }}</span></th>
-                  <th style="width: 82px; text-align: right">操作</th>
+                  <th class="act-col">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -495,23 +500,14 @@ async function ackAlert(a) {
                     </div>
                   </td>
 
-                  <td :title="memTitle(s)">
+                  <td :title="memDiskTitle(s)">
                     <div class="metric-cell">
                       <div class="metric-top mono">
                         <span :class="s.online ? textTone(memPct(s)) : 'muted'">{{ s.online ? pct(memPct(s)) : '—' }}</span>
+                        <span class="muted xs wide-only" v-if="s.online && s.system?.mem_total">{{ bytes(s.latest?.mem_used, 0) }}/{{ bytes(s.system.mem_total, 0) }}</span>
                       </div>
                       <div class="mbar"><div :style="{ width: Math.min(100, s.online ? (memPct(s) || 0) : 0) + '%', background: barColor(s.online ? memPct(s) : null) }" /></div>
-                      <div class="muted xs mono">{{ s.online && s.system?.mem_total ? `${bytes(s.latest?.mem_used, 0)}/${bytes(s.system.mem_total, 0)}` : '—' }}</div>
-                    </div>
-                  </td>
-
-                  <td>
-                    <div class="metric-cell">
-                      <div class="metric-top mono">
-                        <span :class="textTone(diskPct(s))">{{ pct(diskPct(s)) }}</span>
-                      </div>
-                      <div class="mbar"><div :style="{ width: Math.min(100, diskPct(s) || 0) + '%', background: barColor(diskPct(s)) }" /></div>
-                      <div class="muted xs mono">{{ s.system?.disk_total ? `${bytes(s.latest?.disk_used, 0)}/${bytes(s.system.disk_total, 0)}` : '—' }}</div>
+                      <div class="muted xs mono">盘 <span :class="textTone(diskPct(s))">{{ pct(diskPct(s)) }}</span></div>
                     </div>
                   </td>
 
@@ -519,7 +515,7 @@ async function ackAlert(a) {
                     <div class="net-cell mono">
                       <span><i>↑</i> {{ s.online ? rate(s.latest?.net_out) : '—' }}</span>
                       <span><i>↓</i> {{ s.online ? rate(s.latest?.net_in) : '—' }}</span>
-                      <MiniSparkline v-if="sparkFor(s.id)" :values="sparkFor(s.id).net" mode="net" :width="84" :height="13" />
+                      <MiniSparkline v-if="sparkFor(s.id)" class="tbl-spark-net" :values="sparkFor(s.id).net" mode="net" :width="74" :height="12" />
                     </div>
                   </td>
 
@@ -527,21 +523,21 @@ async function ackAlert(a) {
                     <div class="lat-stack">
                       <div v-if="carrierList(s).length" class="lat-pills">
                         <span v-for="c in carrierList(s)" :key="c.key" :class="['lat-pill', c.cls]">
-                          {{ c.short }} {{ c.timeout ? '超时' : Math.round(c.avg) }}<template v-if="!c.timeout && c.loss >= 1">·{{ Math.round(c.loss) }}%</template>
+                          {{ c.short }}{{ c.timeout ? '超' : Math.round(c.avg) }}<template v-if="!c.timeout && c.loss >= 1">·{{ Math.round(c.loss) }}%</template>
                         </span>
                       </div>
                       <span v-else-if="s.backhaul_ms > 0" :class="['lat-pill', latClass(s.backhaul_ms)]">{{ Math.round(s.backhaul_ms) }} ms</span>
                       <span v-else class="muted small">—</span>
-                      <MiniSparkline v-if="sparkFor(s.id)" :values="sparkFor(s.id).lat" :losses="sparkFor(s.id).loss" mode="latency" :width="148" :height="15" />
+                      <MiniSparkline v-if="sparkFor(s.id)" class="tbl-spark-lat" :values="sparkFor(s.id).lat" :losses="sparkFor(s.id).loss" mode="latency" :width="124" :height="14" />
                     </div>
                   </td>
 
-                  <td style="min-width: 142px">
-                    <div class="small mono">{{ bytes(s.usage?.counted) }}{{ s.quota_bytes ? ' / ' + bytes(s.quota_bytes, 0) : '' }}</div>
+                  <td class="quota-col">
+                    <div class="xs mono quota-txt">{{ bytes(s.usage?.counted) }}{{ s.quota_bytes ? ' / ' + bytes(s.quota_bytes, 0) : '' }}</div>
                     <n-progress v-if="s.quota_bytes" type="line" :percentage="Math.min(100, s.usage?.percent || 0)" :show-indicator="false" :height="4" :color="barColor(s.usage?.percent || 0)" />
                   </td>
 
-                  <td style="text-align: right" @click.stop>
+                  <td class="act-col" @click.stop>
                     <div class="row-acts">
                       <button class="qbtn" title="回程延迟曲线" aria-label="回程延迟曲线" @click="openLatency(s)">
                         <Icon d="M3 12h4l3-7 4 14 3-7h4" :size="14" />
@@ -770,6 +766,7 @@ async function ackAlert(a) {
   font-weight: 600;
 }
 
+.probe-table th, .probe-table td { padding: 9px 7px; }
 .probe-table th.sortable { cursor: pointer; user-select: none; }
 .probe-table th.sortable:hover { color: var(--c-text); }
 .s-arr { margin-left: 3px; font-size: 10px; color: var(--c-primary); }
@@ -778,17 +775,17 @@ table.hover tbody tr:hover td { background: #fafbfc; }
 table.hover tbody tr.row-bad td:first-child { box-shadow: inset 3px 0 0 var(--c-danger); padding-left: 8px; }
 table.hover tbody tr.row-warn td:first-child { box-shadow: inset 3px 0 0 var(--c-warning); padding-left: 8px; }
 
-.node-cell { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.node-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .node-info { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.node-top { display: flex; align-items: center; gap: 6px; }
-.node-name { font-weight: 600; color: var(--c-text); }
+.node-top { display: flex; align-items: center; gap: 5px; }
+.node-name { font-weight: 600; color: var(--c-text); max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-name:hover { color: var(--c-primary); }
-.node-sub { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tag.mini { height: 18px; padding: 0 6px; font-size: 11px; }
+.node-sub { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag.mini { height: 18px; padding: 0 5px; font-size: 10.5px; }
 
 .cell-stack { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
 
-.metric-cell { display: flex; flex-direction: column; gap: 3px; min-width: 72px; }
+.metric-cell { display: flex; flex-direction: column; gap: 3px; min-width: 68px; }
 .metric-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .mbar { height: 4px; width: 100%; background: var(--c-surface); border-radius: 2px; overflow: hidden; }
 .mbar div { height: 100%; border-radius: 2px; transition: width .25s ease; }
@@ -798,13 +795,13 @@ table.hover tbody tr.row-warn td:first-child { box-shadow: inset 3px 0 0 var(--c
 
 .lat-cell { cursor: pointer; }
 .lat-stack { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
-.lat-pills { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+.lat-pills { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; }
 .lat-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 6px;
+  padding: 1.5px 5px;
   border-radius: 4px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
   background: var(--c-surface);
@@ -814,12 +811,16 @@ table.hover tbody tr.row-warn td:first-child { box-shadow: inset 3px 0 0 var(--c
 .lat-pill.warn { background: var(--c-warning-soft); color: var(--c-warning); }
 .lat-pill.bad { background: var(--c-danger-soft); color: var(--c-danger); }
 
-.row-acts { display: inline-flex; align-items: center; gap: 2px; opacity: 0.45; transition: opacity .12s; }
+.quota-col { min-width: 112px; }
+.quota-txt { margin-bottom: 3px; font-variant-numeric: tabular-nums; }
+.act-col { width: 72px; text-align: right; }
+
+.row-acts { display: inline-flex; align-items: center; gap: 1px; opacity: 0.48; transition: opacity .12s; }
 table.hover tbody tr:hover .row-acts,
 table.hover tbody tr:focus-within .row-acts { opacity: 1; }
 .qbtn {
-  width: 26px;
-  height: 26px;
+  width: 23px;
+  height: 23px;
   border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;
@@ -832,6 +833,32 @@ table.hover tbody tr:focus-within .row-acts { opacity: 1; }
 }
 .qbtn:hover:not(:disabled) { background: var(--c-surface); border-color: var(--c-border); color: var(--c-text); }
 .qbtn:disabled { opacity: 0.3; cursor: not-allowed; }
+
+/* Container-adaptive tightening for 1080p scaled screens (~700px–960px card width) */
+@container (max-width: 980px) {
+  .wide-only { display: none; }
+  .probe-table th, .probe-table td { padding: 8px 5px; }
+  .node-name { max-width: 132px; }
+  .node-sub { max-width: 150px; }
+  .metric-cell { min-width: 58px; }
+  .quota-col { min-width: 94px; }
+  .lat-pill { padding: 1px 4px; font-size: 10.5px; }
+  .tbl-spark-lat { width: 104px !important; }
+  .tbl-spark-net { width: 64px !important; }
+  .act-col { width: 64px; }
+  .qbtn { width: 21px; height: 21px; }
+}
+@container (max-width: 880px) {
+  .probe-table th, .probe-table td { padding: 7px 4px; font-size: 12px; }
+  .node-name { max-width: 112px; }
+  .node-sub { max-width: 124px; }
+  .metric-cell { min-width: 52px; }
+  .quota-col { min-width: 84px; }
+  .lat-pills { flex-wrap: wrap; max-width: 120px; }
+  .tbl-spark-lat { width: 96px !important; }
+  .tbl-spark-net { width: 56px !important; }
+  .act-col { display: none; }
+}
 
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
 .m-cards { display: flex; flex-direction: column; gap: 10px; }
@@ -862,7 +889,13 @@ table.hover tbody tr:focus-within .row-acts { opacity: 1; }
 
 .fab { position: fixed; right: 16px; bottom: calc(72px + var(--safe-bottom)); width: 52px; height: 52px; border-radius: 50%; border: none; background: var(--c-primary); color: #fff; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(15, 123, 69, .35); z-index: 15; }
 
-@media (max-width: 1200px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 1260px) {
+  .stats { gap: 10px; }
+  .stat { padding: 14px 14px; }
+  .stat b { font-size: 22px; }
+  .bw-val { font-size: 13px; }
+}
+@media (max-width: 980px) { .stats { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 767px) {
   .stats { grid-template-columns: 1fr 1fr; gap: 10px; }
   .stat b { font-size: 20px; }

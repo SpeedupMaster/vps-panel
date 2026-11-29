@@ -223,7 +223,7 @@ function textTone(p) {
 .pcard-net b { color: var(--c-muted); font-weight: 500; margin-right: 2px; }
 .pcard-quota { display: flex; flex-direction: column; gap: 4px; }
 .pcard-quota-row { display: flex; justify-content: space-between; align-items: center; }
-.pcard-trends { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; padding-top: 8px; border-top: 1px solid var(--c-border); }
+.pcard-trends { margin-top: auto; display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; padding-top: 8px; border-top: 1px solid var(--c-border); }
 .ptrend-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .ptrend-block.right { align-items: flex-end; cursor: pointer; }
 .xs { font-size: 11px; line-height: 1.2; }
