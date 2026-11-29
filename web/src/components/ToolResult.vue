@@ -1,7 +1,8 @@
 <script setup>
 // Renders a saved tool result (store.ToolResult) by tool type.
 import { computed, ref } from 'vue'
-import { bytes } from '../format'
+import { bytes, copy } from '../format'
+import { ui } from '../store'
 import { CATEGORIES, CATEGORY_MAP, PROFILE_LABEL, formatSysctlVal, parseTuneChanges, sysctlMeta } from '../netTune'
 import ServiceIcon from './ServiceIcon.vue'
 
@@ -51,31 +52,54 @@ const ipFlags = computed(() => [...new Set((d.value?.sources || []).flatMap((s) 
 
 // ---------- trace ----------
 const carrier = { telecom: '电信', unicom: '联通', mobile: '移动' }
-const lineGrade = { 'CN2 GIA': ['ok', '精品'], 9929: ['ok', '精品'], CMI: ['ok', '精品'], 'CN2 GT': ['info', '优化'], 163: ['', '普通'], 4837: ['', '普通'], CMNET: ['', '普通'] }
+const lineGrade = {
+  'CN2 GIA': ['ok', '精品'], CMIN2: ['ok', '精品'], 9929: ['ok', '精品'], CMI: ['ok', '优化'],
+  'CN2 GT': ['info', '优化'], 163: ['', '普通'], 4837: ['', '普通'], CMNET: ['', '普通'],
+}
 const hopTags = [
   [/^59\.43\./, 'CN2', 'ok'],
   [/^202\.97\./, '163 骨干', 'info'],
   [/^(218\.105|210\.51)\./, '9929', 'ok'],
   [/^219\.158\./, '4837 骨干', 'info'],
+  [/^223\.120\.(17|19)\./, 'CMIN2', 'ok'],
   [/^223\.(118|119|120|121)\./, 'CMI', 'ok'],
   [/^(221\.183|221\.176)\./, 'CMNET 骨干', 'info'],
   [/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/, '内网', ''],
 ]
-const hopTag = (ip) => hopTags.find(([re]) => re.test(ip))
-const traceRows = computed(() => arr.value.map((t) => ({
-  ...t,
-  taggedHops: (t.hops || []).map((h) => ({ ip: h, tag: hopTag(h) })),
-})))
+const asnTags = {
+  AS4809: ['CN2', 'ok'], AS23764: ['CTGNet', 'ok'], AS4134: ['163 骨干', 'info'],
+  AS9929: ['9929', 'ok'], AS10099: ['CUG', 'ok'], AS4837: ['4837 骨干', 'info'],
+  AS58807: ['CMIN2', 'ok'], AS58453: ['CMI', 'ok'], AS9808: ['CMNET', 'info'],
+}
+const hopTag = (ip, asn) => (asn && asnTags[asn] ? [null, ...asnTags[asn]] : hopTags.find(([re]) => re.test(ip)))
+const traceRows = computed(() => arr.value.map((t) => {
+  const src = Array.isArray(t.details) && t.details.length
+    ? t.details
+    : (t.hops || []).map((ip, idx) => ({ hop: idx + 1, ip }))
+  return {
+    ...t,
+    taggedHops: src.map((h) => ({ ...h, tag: hopTag(h.ip, h.asn) })),
+  }
+}))
 
 // ---------- reality ----------
+const realityFilter = ref('all') // 'all' | 'ok' | 'nocdn'
 const realitySorted = computed(() => [...arr.value].sort((a, b) => (b.ok - a.ok) || (a.handshake_ms || 1e9) - (b.handshake_ms || 1e9)))
 const realityOk = computed(() => arr.value.filter((c) => c.ok).length)
 const realityCdn = computed(() => arr.value.filter((c) => c.cdn).length)
+const realityFiltered = computed(() => {
+  if (realityFilter.value === 'ok') return realitySorted.value.filter((c) => c.ok)
+  if (realityFilter.value === 'nocdn') return realitySorted.value.filter((c) => !c.cdn)
+  return realitySorted.value
+})
 // Results from agents before CDN detection have no "cdn" key at all.
 const cdnChecked = computed(() => arr.value.some((c) => 'cdn' in c))
 const realityVerdict = (c) => (c.ok ? '可用' : c.cdn ? '走 CDN' : c.redirect ? '有跳转' : '不可用')
 const realityReason = (c) => (c.ok ? '' : c.cdn ? c.cdn_by || '' : c.redirect ? '→ ' + c.redirect.replace(/^跳转到\s*/, '') : c.error || '')
 const hsClass = (v) => (!v ? '' : v < 50 ? 'ok-text' : v < 200 ? '' : 'warn-text')
+async function copyDomain(domain) {
+  if (await copy(domain)) ui.message.success(`已复制 ${domain}`)
+}
 
 // ---------- net status & tune net ----------
 const sysctlHint = (k, v) => formatSysctlVal(k, v)
@@ -132,7 +156,10 @@ const netStatusRows = computed(() => {
         <service-icon :name="it.name" />
         <div class="t-body">
           <b class="t-name">{{ it.name }}</b>
-          <span class="small muted t-sub">{{ [it.region, it.detail].filter(Boolean).join(' · ') || '—' }}</span>
+          <span class="small muted t-sub">
+            {{ [it.region, it.detail].filter(Boolean).join(' · ') || '—' }}
+            <template v-if="it.latency_ms"> · <span class="mono">{{ it.latency_ms }}ms</span></template>
+          </span>
         </div>
         <span :class="['tag', unlockClass[it.status]]">{{ unlockText[it.status] || it.status }}</span>
       </div>
@@ -155,8 +182,10 @@ const netStatusRows = computed(() => {
     </div>
     <div class="kv">
       <span>IP</span><span class="mono">{{ d.ip }}</span>
-      <span>ASN</span><span>{{ d.asn }} · {{ d.org }}</span>
-      <span>位置</span><span>{{ d.country }} {{ d.city }}</span>
+      <span>ASN</span><span>{{ [d.asn, d.org].filter(Boolean).join(' · ') || '—' }}</span>
+      <template v-if="d.isp && d.isp !== d.org"><span>ISP</span><span>{{ d.isp }}</span></template>
+      <template v-if="d.reverse"><span>反向解析</span><span class="mono small">{{ d.reverse }}</span></template>
+      <span>位置</span><span>{{ [d.country, d.city].filter(Boolean).join(' ') || '—' }}</span>
       <template v-if="d.blacklist?.length"><span>命中黑名单</span><span class="bad-text">{{ d.blacklist.join('、') }}</span></template>
     </div>
     <div v-if="d.sources?.length" class="table-wrap">
@@ -185,8 +214,12 @@ const netStatusRows = computed(() => {
       <div class="small muted mono t-target" :title="t.target">{{ t.target }}</div>
       <ol class="hops">
         <li v-for="(h, j) in t.taggedHops" :key="j">
-          <span class="h-no">{{ j + 1 }}</span><span class="mono">{{ h.ip }}</span>
+          <span class="h-no">{{ h.hop || j + 1 }}</span>
+          <span class="mono h-ip">{{ h.ip }}</span>
           <span v-if="h.tag" :class="['tag', 'h-tag', h.tag[2]]">{{ h.tag[1] }}</span>
+          <span v-else-if="h.asn" class="h-asn mono">{{ h.asn }}</span>
+          <span class="spacer" />
+          <span v-if="h.rtt_ms" class="h-rtt mono">{{ num(h.rtt_ms, 1) }} ms</span>
         </li>
         <li v-if="!t.taggedHops.length" class="muted small">没有响应的节点</li>
       </ol>
@@ -196,41 +229,75 @@ const netStatusRows = computed(() => {
   <!-- 测速 / iperf -->
   <div v-else-if="tool === 'speedtest' && d.server !== undefined" class="res">
     <div class="stats">
-      <div class="stat"><span class="s-label">下载</span><span class="s-val big">{{ num(d.down_mbps, 1) }}<small> Mbps</small></span></div>
-      <div class="stat"><span class="s-label">上传</span><span class="s-val big">{{ num(d.up_mbps, 1) }}<small> Mbps</small></span></div>
-      <div class="stat"><span class="s-label">延迟</span><span class="s-val big">{{ num(d.ping_ms, 1) }}<small> ms</small></span></div>
+      <div class="stat"><span class="s-label">多线程下载</span><span class="s-val big ok-text">{{ num(d.down_mbps, 1) }}<small> Mbps</small></span></div>
+      <div class="stat"><span class="s-label">多线程上传</span><span class="s-val big">{{ num(d.up_mbps, 1) }}<small> Mbps</small></span></div>
+      <div v-if="d.single_down_mbps" class="stat"><span class="s-label">单线程下载</span><span class="s-val big">{{ num(d.single_down_mbps, 1) }}<small> Mbps</small></span></div>
+      <div class="stat">
+        <span class="s-label">延迟{{ d.jitter_ms != null ? ' / 抖动' : '' }}</span>
+        <span class="s-val big">{{ num(d.ping_ms, 1) }}<small> ms</small></span>
+        <span v-if="d.jitter_ms != null" class="small muted mono">抖动 ±{{ num(d.jitter_ms, 1) }} ms</span>
+      </div>
     </div>
-    <div class="small muted">测速点：{{ d.server }}</div>
+    <div class="small muted">测速点：<span class="mono">{{ d.server }}</span><template v-if="d.colo"> · PoP <b class="mono">{{ d.colo }}</b></template></div>
   </div>
   <div v-else-if="tool === 'iperf' && d.mbps !== undefined" class="res">
     <div class="stats">
-      <div class="stat"><span class="s-label">对端 → 本机</span><span class="s-val big">{{ num(d.mbps) }}<small> Mbps</small></span></div>
+      <div v-if="d.mode === 'both' || d.mode === 'download' || !d.mode" class="stat">
+        <span class="s-label">对端 → 本机（下载）</span>
+        <span class="s-val big ok-text">{{ num(d.down_mbps ?? d.mbps, 1) }}<small> Mbps</small></span>
+      </div>
+      <div v-if="d.mode === 'both' || d.mode === 'upload'" class="stat">
+        <span class="s-label">本机 → 对端（上传）</span>
+        <span class="s-val big">{{ num(d.up_mbps ?? d.mbps, 1) }}<small> Mbps</small></span>
+      </div>
+      <div v-if="d.streams" class="stat">
+        <span class="s-label">并发线程</span>
+        <span class="s-val big">{{ d.streams }}<small> 线程</small></span>
+      </div>
+      <div v-if="d.retransmits !== undefined" class="stat">
+        <span class="s-label">TCP 重传</span>
+        <span :class="['s-val', 'big', d.retransmits > 50 ? 'warn-text' : '']">{{ d.retransmits }}<small> 次</small></span>
+      </div>
     </div>
-    <div class="small muted">iperf3 反向模式测 10 秒，数值为本机收到的平均带宽。</div>
+    <div class="small muted">iperf3 实测 10 秒平均吞吐。重传偏高时可结合「网络优化」调整缓冲档位。</div>
   </div>
 
   <!-- Reality 目标扫描 -->
   <div v-else-if="tool === 'reality_scan' && Array.isArray(d)" class="res">
     <div class="sum">
-      <span class="small muted">{{ realityOk }} / {{ d.length }} 个可用</span>
+      <span class="tag ok">{{ realityOk }} / {{ d.length }} 个可用</span>
       <span v-if="realityCdn" class="tag warn">{{ realityCdn }} 个走 CDN</span>
-      <span v-if="realitySorted[0]?.ok" class="small">推荐 <b class="mono">{{ realitySorted[0].domain }}</b>（握手 {{ Math.round(realitySorted[0].handshake_ms) }} ms）</span>
+      <span v-if="realitySorted[0]?.ok" class="small">
+        推荐 <b class="mono">{{ realitySorted[0].domain }}</b>（{{ Math.round(realitySorted[0].handshake_ms) }} ms）
+        <button type="button" class="link-btn small" style="margin-left: 4px" @click="copyDomain(realitySorted[0].domain)">复制</button>
+      </span>
+      <span class="spacer" />
+      <div class="pill-tabs">
+        <button type="button" :class="['p-tab', { on: realityFilter === 'all' }]" @click="realityFilter = 'all'">全部 ({{ d.length }})</button>
+        <button type="button" :class="['p-tab', { on: realityFilter === 'ok' }]" @click="realityFilter = 'ok'">仅可用 ({{ realityOk }})</button>
+        <button type="button" :class="['p-tab', { on: realityFilter === 'nocdn' }]" @click="realityFilter = 'nocdn'">排除 CDN ({{ d.length - realityCdn }})</button>
+      </div>
     </div>
     <div v-if="!cdnChecked" class="banner warn">这份结果来自旧版 Agent，没有检测目标是否走 CDN。升级 Agent 后重新扫描。</div>
-    <div v-else-if="realityCdn" class="banner warn"><span>
-      Reality 会把未通过认证的连接原样转发给目标站。目标走 CDN 时，扫描器会把这台 VPS 当成该 CDN 的中转 IP，用它访问 CDN 上的其他网站，跑掉 VPS 的流量。
-      <template v-if="!realityOk">默认列表里的大站基本都在 CDN 后面，可以在上方填入自己的候选域名重新扫描，优先选和 VPS 同机房、不走 CDN 的网站。</template>
+    <div v-else-if="realityCdn && !realityOk" class="banner warn"><span>
+      Reality 会把未通过认证的连接原样转发给目标站。目标走 CDN 时，扫描器会把这台 VPS 当成该 CDN 的中转 IP，跑掉流量。可以在上方填入和 VPS 同机房、不走 CDN 的候选域名重新扫描。
     </span></div>
     <div class="table-wrap">
       <table class="plain">
-        <thead><tr><th>目标站</th><th title="TLS 1.3、HTTP/2、X25519 三项都要支持">握手特性</th><th>握手</th><th>CDN</th><th>结论</th></tr></thead>
+        <thead><tr><th>目标站</th><th title="TLS 1.3、HTTP/2、X25519 三项都要支持；PQ 表示支持后量子 ML-KEM-768">握手特性</th><th>握手</th><th>CDN</th><th>结论</th></tr></thead>
         <tbody>
-          <tr v-for="c in realitySorted" :key="c.domain" :class="{ dim: !c.ok }">
-            <td class="mono small">{{ c.domain }}</td>
+          <tr v-for="c in realityFiltered" :key="c.domain" :class="{ dim: !c.ok }">
+            <td class="mono small">
+              <span class="dom-cell">
+                <span>{{ c.domain }}</span>
+                <button v-if="c.ok" type="button" class="copy-mini" title="复制域名" @click="copyDomain(c.domain)">复制</button>
+              </span>
+            </td>
             <td class="nowrap feats">
               <span :class="c.tls13 ? 'ok-text' : 'bad-text'">{{ c.tls13 ? '' : '✕' }}TLS1.3</span>
               <span :class="c.h2 ? 'ok-text' : 'bad-text'">{{ c.h2 ? '' : '✕' }}H2</span>
               <span :class="c.x25519 ? 'ok-text' : 'bad-text'">{{ c.x25519 ? '' : '✕' }}X25519</span>
+              <span v-if="c.mlkem768" class="pq-badge" title="支持 X25519MLKEM768 后量子密钥交换">PQ</span>
             </td>
             <td :class="['mono', 'nowrap', hsClass(c.handshake_ms)]">{{ c.handshake_ms ? Math.round(c.handshake_ms) + ' ms' : '—' }}</td>
             <td class="nowrap">
@@ -390,11 +457,19 @@ const netStatusRows = computed(() => {
 .trace .t-head { justify-content: flex-start; }
 .t-target { margin: 2px 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hops { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.hops li { display: flex; align-items: center; gap: 8px; min-height: 24px; font-size: 12px; }
-.h-no { width: 18px; text-align: right; color: var(--c-muted); font-family: var(--mono); font-size: 11px; flex: none; }
+.hops li { display: flex; align-items: center; gap: 6px; min-height: 24px; font-size: 12px; }
+.h-no { width: 18px; text-align: right; color: var(--c-muted); font-family: var(--mono); font-size: 11px; flex: none; font-variant-numeric: tabular-nums; }
+.h-ip { font-size: 12px; font-variant-numeric: tabular-nums; }
 .h-tag { height: 18px; padding: 0 6px; font-size: 11px; }
+.h-asn { font-size: 11px; color: var(--c-muted); }
+.h-rtt { font-size: 11.5px; color: var(--c-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 table.plain tr.dim td { color: var(--c-muted); }
+.dom-cell { display: inline-flex; align-items: center; gap: 6px; }
+.copy-mini { border: 1px solid var(--c-border); background: #fff; color: var(--c-muted); border-radius: 3px; font: inherit; font-size: 11px; padding: 0 5px; height: 19px; cursor: pointer; opacity: 0; transition: opacity .15s, border-color .15s, color .15s; }
+tr:hover .copy-mini, .copy-mini:focus-visible { opacity: 1; }
+.copy-mini:hover { border-color: var(--c-primary); color: var(--c-primary); }
+.pq-badge { display: inline-block; font-size: 10.5px; padding: 0 4px; border-radius: 3px; background: var(--c-primary-soft); color: var(--c-primary); font-weight: 600; }
 .feats { font-family: var(--mono); font-size: 11px; }
 .feats span + span { margin-left: 6px; }
 .verdict .reason { display: block; margin-top: 3px; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

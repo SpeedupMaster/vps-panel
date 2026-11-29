@@ -3,6 +3,7 @@ package tasks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -18,6 +19,8 @@ type IPQualityResult struct {
 	IP        string     `json:"ip"`
 	ASN       string     `json:"asn"`
 	Org       string     `json:"org"`
+	ISP       string     `json:"isp,omitempty"`
+	Reverse   string     `json:"reverse,omitempty"`
 	Country   string     `json:"country"`
 	City      string     `json:"city"`
 	Type      string     `json:"type"`
@@ -25,7 +28,7 @@ type IPQualityResult struct {
 	Proxy     bool       `json:"proxy"`
 	Blacklist []string   `json:"blacklist"`
 	Checked   int        `json:"checked"`
-	Sources   []IPSource `json:"sources"` // per-provider verdicts; top fields mirror proxycheck.io
+	Sources   []IPSource `json:"sources"` // per-provider verdicts; top fields mirror proxycheck.io with fallbacks
 }
 
 // IPSource is one provider's verdict on the IP.
@@ -67,35 +70,106 @@ func flagIf(flags []string, cond bool, name string) []string {
 	return flags
 }
 
+// Active DNSBL zones (dead SORBS removed; Spamhaus PBL 127.0.0.10/11 filtered out below).
 var dnsbls = []string{
 	"zen.spamhaus.org", "bl.spamcop.net", "b.barracudacentral.org", "psbl.surriel.com",
 	"dnsbl-1.uceprotect.net", "dnsbl.dronebl.org", "ix.dnsbl.manitu.net", "truncate.gbudb.net",
-	"bl.mailspike.net", "all.s5h.net", "dnsbl.sorbs.net", "spam.dnsbl.anonmails.de",
+	"bl.mailspike.net", "all.s5h.net", "bl.0spam.org", "spam.dnsbl.anonmails.de",
+}
+
+func lookupIPMeta(ctx context.Context) (ip, asn, org, country, city string, err error) {
+	// Primary: ipinfo.io
+	var info struct{ IP, City, Country, Org string }
+	if e := getJSON(ctx, "https://ipinfo.io/json", &info); e == nil && info.IP != "" {
+		asnStr, orgStr, ok := strings.Cut(info.Org, " ")
+		if !ok {
+			orgStr = info.Org
+		}
+		return info.IP, asnStr, orgStr, info.Country, info.City, nil
+	} else {
+		err = e
+	}
+	// Fallback 1: ip.sb
+	var sb struct {
+		IP          string `json:"ip"`
+		CountryCode string `json:"country_code"`
+		City        string `json:"city"`
+		ASN         int    `json:"asn"`
+		Org         string `json:"organization"`
+	}
+	if e := getJSON(ctx, "https://api.ip.sb/geoip", &sb); e == nil && sb.IP != "" {
+		a := ""
+		if sb.ASN > 0 {
+			a = fmt.Sprintf("AS%d", sb.ASN)
+		}
+		return sb.IP, a, sb.Org, sb.CountryCode, sb.City, nil
+	}
+	// Fallback 2: ip-api.com
+	var ia struct {
+		Status      string `json:"status"`
+		Query       string `json:"query"`
+		CountryCode string `json:"countryCode"`
+		City        string `json:"city"`
+		AS          string `json:"as"`
+		Org         string `json:"org"`
+	}
+	if e := getJSON(ctx, "http://ip-api.com/json/?fields=status,query,countryCode,city,as,org", &ia); e == nil && ia.Status == "success" && ia.Query != "" {
+		a, _, _ := strings.Cut(ia.AS, " ")
+		return ia.Query, a, ia.Org, ia.CountryCode, ia.City, nil
+	}
+	if err == nil {
+		err = errors.New("无法获取公网 IP 归属信息")
+	}
+	return "", "", "", "", "", err
 }
 
 func IPQuality(ctx context.Context, keys proto.IPQualityKeys, out func(string)) (*IPQualityResult, error) {
 	defer sharedCheckTransport.CloseIdleConnections()
-	r := &IPQualityResult{}
-	_, body, err := get(ctx, "https://ipinfo.io/json", true)
+	ip, asn, org, country, city, err := lookupIPMeta(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var info struct{ IP, City, Country, Org string }
-	_ = json.Unmarshal([]byte(body), &info)
-	r.IP, r.City, r.Country = info.IP, info.City, info.Country
-	if asn, org, ok := strings.Cut(info.Org, " "); ok {
-		r.ASN, r.Org = asn, org
-	}
+	r := &IPQualityResult{IP: ip, ASN: asn, Org: org, Country: country, City: city}
 	out(fmt.Sprintf("IP %s  %s %s  %s %s\n", r.IP, r.Country, r.City, r.ASN, r.Org))
+
+	var (
+		pcOK         bool
+		ipapiIsType  string
+		ipapiIsProxy bool
+		iaISP        string
+		iaRev        string
+		iaHosting    bool
+		iaProxy      bool
+		mu           sync.Mutex
+	)
 
 	providers := []func(context.Context, string) IPSource{
 		func(ctx context.Context, ip string) IPSource {
 			s, typ, risk, proxy := checkProxyCheck(ctx, ip)
-			r.Type, r.Risk, r.Proxy = typ, risk, proxy
+			mu.Lock()
+			if s.Error == "" {
+				pcOK = true
+				r.Type, r.Risk, r.Proxy = typ, risk, proxy
+			}
+			mu.Unlock()
 			return s
 		},
-		func(ctx context.Context, ip string) IPSource { return checkIPAPIIs(ctx, ip, keys.IPAPIIs) },
-		checkIPAPICom,
+		func(ctx context.Context, ip string) IPSource {
+			s, proxy := checkIPAPIIs(ctx, ip, keys.IPAPIIs)
+			mu.Lock()
+			if s.Error == "" && s.Skipped == "" {
+				ipapiIsType, ipapiIsProxy = s.Type, proxy
+			}
+			mu.Unlock()
+			return s
+		},
+		func(ctx context.Context, ip string) IPSource {
+			s, isp, rev, hosting, proxy := checkIPAPICom(ctx, ip)
+			mu.Lock()
+			iaISP, iaRev, iaHosting, iaProxy = isp, rev, hosting, proxy
+			mu.Unlock()
+			return s
+		},
 	}
 	r.Sources = make([]IPSource, len(providers))
 	var wg sync.WaitGroup
@@ -106,6 +180,18 @@ func IPQuality(ctx context.Context, keys proto.IPQualityKeys, out func(string)) 
 	wg.Add(1)
 	go func() { defer wg.Done(); r.Blacklist, r.Checked = checkDNSBL(ctx, r.IP) }()
 	wg.Wait()
+
+	r.ISP = iaISP
+	r.Reverse = iaRev
+	if !pcOK {
+		// Fall back to secondary sources when proxycheck.io is rate-limited or unreachable.
+		if ipapiIsType != "" {
+			r.Type = ipapiIsType
+		} else if iaHosting {
+			r.Type = "Hosting"
+		}
+		r.Proxy = ipapiIsProxy || iaProxy
+	}
 
 	for _, s := range r.Sources {
 		out(s.line())
@@ -146,11 +232,11 @@ func checkProxyCheck(ctx context.Context, ip string) (s IPSource, typ string, ri
 }
 
 // ipapi.is: detection flags require a free account key; skip when unconfigured.
-func checkIPAPIIs(ctx context.Context, ip, key string) IPSource {
+func checkIPAPIIs(ctx context.Context, ip, key string) (IPSource, bool) {
 	s := IPSource{Name: "ipapi.is"}
 	if key == "" {
 		s.Skipped = "未配置 API key"
-		return s
+		return s, false
 	}
 	var d struct {
 		Error        string `json:"error"`
@@ -169,11 +255,11 @@ func checkIPAPIIs(ctx context.Context, ip, key string) IPSource {
 	q := url.Values{"q": {ip}, "key": {key}}
 	if err := getJSON(ctx, "https://api.ipapi.is/?"+q.Encode(), &d); err != nil {
 		s.Error = errText(err)
-		return s
+		return s, false
 	}
 	if d.Error != "" {
 		s.Error = d.Error
-		return s
+		return s, false
 	}
 	s.Type = d.Company.Type
 	for _, f := range []struct {
@@ -185,29 +271,45 @@ func checkIPAPIIs(ctx context.Context, ip, key string) IPSource {
 	if d.Company.AbuserScore != "" {
 		s.Score = "滥用分 " + d.Company.AbuserScore
 	}
-	return s
+	return s, d.IsProxy || d.IsVPN || d.IsTor
 }
 
 // ip-api.com: free, no key, 45 req/min, HTTP only on the free tier.
-func checkIPAPICom(ctx context.Context, ip string) IPSource {
-	s := IPSource{Name: "ip-api.com"}
+func checkIPAPICom(ctx context.Context, ip string) (s IPSource, isp, reverse string, hosting, proxy bool) {
+	s.Name = "ip-api.com"
 	var d struct {
-		Status, Message        string
-		Proxy, Hosting, Mobile bool
+		Status, Message, ISP, Reverse string
+		Proxy, Hosting, Mobile        bool
 	}
-	if err := getJSON(ctx, "http://ip-api.com/json/"+ip+"?fields=status,message,proxy,hosting,mobile", &d); err != nil {
+	if err := getJSON(ctx, "http://ip-api.com/json/"+ip+"?fields=status,message,isp,reverse,proxy,hosting,mobile", &d); err != nil {
 		s.Error = errText(err)
-		return s
+		return
 	}
 	if d.Status != "success" {
 		s.Error = d.Message
 		if s.Error == "" {
 			s.Error = "无结果"
 		}
-		return s
+		return
 	}
+	isp, reverse, hosting, proxy = d.ISP, d.Reverse, d.Hosting, d.Proxy
 	s.Flags = flagIf(flagIf(flagIf(s.Flags, d.Hosting, "机房"), d.Proxy, "代理"), d.Mobile, "移动网络")
-	return s
+	return
+}
+
+// isDNSBLListed filters out Spamhaus resolver-error codes (127.255.x.x) and PBL
+// policy-list codes (127.0.0.10/11) which do not indicate spam/abuse blacklisting.
+func isDNSBLListed(zone string, addrs []string) bool {
+	for _, a := range addrs {
+		if !strings.HasPrefix(a, "127.0.0.") {
+			continue
+		}
+		if zone == "zen.spamhaus.org" && (a == "127.0.0.10" || a == "127.0.0.11") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // checkDNSBL looks the IPv4 address up in each DNSBL; IPv6 is skipped (checked = 0).
@@ -224,12 +326,12 @@ func checkDNSBL(ctx context.Context, addr string) (listed []string, checked int)
 		wg.Add(1)
 		go func(bl string) {
 			defer wg.Done()
-			c, cancel := context.WithTimeout(ctx, 5*time.Second)
+			c, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
 			addrs, err := res.LookupHost(c, rev+"."+bl)
 			mu.Lock()
 			checked++
-			if err == nil && len(addrs) > 0 && strings.HasPrefix(addrs[0], "127.0.0.") {
+			if err == nil && isDNSBLListed(bl, addrs) {
 				listed = append(listed, bl)
 			}
 			mu.Unlock()

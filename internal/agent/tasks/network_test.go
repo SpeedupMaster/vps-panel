@@ -24,6 +24,58 @@ func TestParseHopsSkipsHeader(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}
+	details := parseHopDetails(text)
+	if len(details) != 4 || details[2].Hop != 4 || details[2].RTTMs != 25.3 {
+		t.Fatalf("parseHopDetails = %+v", details)
+	}
+}
+
+func TestClassifyBackboneAndASN(t *testing.T) {
+	nt := `1  10.0.0.1  AS0  0.5 ms
+2  223.120.19.5  AS58807  United States  142.4 ms
+3  221.183.55.1  AS9808  China  165.1 ms`
+	ds := parseHopDetails(nt)
+	hops := parseHops(nt)
+	if got := classifyWithDetails("mobile", hops, ds); got != "CMIN2" {
+		t.Fatalf("mobile CMIN2 = %q, want CMIN2", got)
+	}
+	if len(ds) != 3 || ds[1].ASN != "AS58807" || ds[1].RTTMs != 142.4 {
+		t.Fatalf("nexttrace details = %+v", ds)
+	}
+	if got := classifyWithDetails("telecom", []string{"59.43.1.1"}, nil); got != "CN2 GIA" {
+		t.Fatalf("telecom CN2 GIA = %q", got)
+	}
+	if got := classifyWithDetails("unicom", []string{"1.2.3.4"}, []TraceHop{{ASN: "AS10099"}}); got != "9929" {
+		t.Fatalf("unicom CUG AS10099 = %q, want 9929", got)
+	}
+}
+
+func TestParseIperfJSONAndDNSBLAndChatGPT(t *testing.T) {
+	bidir := `{"end":{"sum_sent":{"bits_per_second":500000000,"retransmits":3},"sum_received":{"bits_per_second":480000000},"sum_sent_bidir_reverse":{"bits_per_second":900000000,"retransmits":2},"sum_received_bidir_reverse":{"bits_per_second":850000000}}}`
+	r := parseIperfJSON(bidir, "both", 4)
+	if r.DownMbps != 850 || r.UpMbps != 480 || r.Retransmits != 5 || r.Streams != 4 {
+		t.Fatalf("bidir iperf = %+v", r)
+	}
+
+	if isDNSBLListed("zen.spamhaus.org", []string{"127.0.0.10"}) {
+		t.Fatal("Spamhaus PBL 127.0.0.10 should not count as spam blacklist")
+	}
+	if !isDNSBLListed("zen.spamhaus.org", []string{"127.0.0.2"}) {
+		t.Fatal("Spamhaus SBL 127.0.0.2 should count as listed")
+	}
+	if isDNSBLListed("zen.spamhaus.org", []string{"127.255.255.254"}) {
+		t.Fatal("Spamhaus query error 127.255.255.254 should not count as listed")
+	}
+
+	if st, _ := chatGPTVerdict(403, "Forbidden", 200, ""); st != "no" {
+		t.Fatalf("chatGPT 403 = %q, want no", st)
+	}
+	if st, _ := chatGPTVerdict(200, "ok", 200, "VPN detected"); st != "partial" {
+		t.Fatalf("chatGPT VPN = %q, want partial", st)
+	}
+	if st, _ := chatGPTVerdict(200, "ok", 200, "ok"); st != "yes" {
+		t.Fatalf("chatGPT ok = %q, want yes", st)
+	}
 }
 
 func TestGeminiVerdict(t *testing.T) {

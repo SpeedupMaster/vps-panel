@@ -33,12 +33,19 @@ func httpClient(timeout time.Duration, follow bool) *http.Client {
 }
 
 func get(ctx context.Context, rawURL string, follow bool) (*http.Response, string, error) {
+	return getWithHeaders(ctx, rawURL, follow, nil)
+}
+
+func getWithHeaders(ctx context.Context, rawURL string, follow bool, headers map[string]string) (*http.Response, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := httpClient(15*time.Second, follow).Do(req)
 	if err != nil {
 		return nil, "", err

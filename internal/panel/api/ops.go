@@ -237,14 +237,16 @@ func (a *API) runTool(c *gin.Context) {
 
 func (a *API) runIperf(c *gin.Context) {
 	var in struct {
-		From uint `json:"from"`
-		To   uint `json:"to"`
+		From    uint   `json:"from"`
+		To      uint   `json:"to"`
+		Mode    string `json:"mode"`
+		Streams int    `json:"streams"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil || in.From == 0 || in.To == 0 || in.From == in.To {
 		bad(c, errors.New("请选择两台不同的服务器"))
 		return
 	}
-	id, err := a.P.RunIperf(in.From, in.To)
+	id, err := a.P.RunIperfWith(in.From, in.To, in.Mode, in.Streams)
 	if err != nil {
 		bad(c, err)
 		return

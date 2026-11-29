@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vpspanel/internal/agent"
@@ -21,7 +22,7 @@ type DiagItem struct {
 }
 
 // Diagnose checks Xray, listening ports, firewall, backhaul reachability,
-// clock skew, DNS and recent logs.
+// outbound connectivity, clock skew, DNS, network tuning, resources and recent logs.
 //
 //	args["ports"]   = "443,8443"            ports Xray should listen on
 //	args["targets"] = "telecom=host:80,..." backhaul probe targets
@@ -84,10 +85,13 @@ func Diagnose(ctx context.Context, a *agent.Agent, args map[string]string, out f
 		}
 	}
 
-	// backhaul: TCP to domestic targets. All-failed while foreign sites work
-	// strongly suggests the IP is blocked.
-	ok, total := 0, 0
-	var parts []string
+	// backhaul: probe all domestic targets concurrently to avoid serial timeout stalls.
+	type targetSpec struct {
+		name string
+		host string
+		port int
+	}
+	var specs []targetSpec
 	for _, pair := range strings.Split(args["targets"], ",") {
 		name, hp, found := strings.Cut(strings.TrimSpace(pair), "=")
 		if !found {
@@ -95,71 +99,167 @@ func Diagnose(ctx context.Context, a *agent.Agent, args map[string]string, out f
 		}
 		host, ps, _ := net.SplitHostPort(hp)
 		port, _ := strconv.Atoi(ps)
-		total++
-		var rtts []float64
-		for i := 0; i < 3; i++ {
-			if d, err := prober.TCPPing(host, port, 3*time.Second); err == nil {
-				rtts = append(rtts, float64(d.Microseconds())/1000)
+		if host == "" || port <= 0 {
+			continue
+		}
+		specs = append(specs, targetSpec{name, host, port})
+	}
+	type probeOut struct {
+		ok   bool
+		text string
+	}
+	results := make([]probeOut, len(specs))
+	var wg sync.WaitGroup
+	for i, sp := range specs {
+		wg.Add(1)
+		go func(i int, sp targetSpec) {
+			defer wg.Done()
+			var rtts []float64
+			for n := 0; n < 3; n++ {
+				if d, err := prober.TCPPing(sp.host, sp.port, 3*time.Second); err == nil {
+					rtts = append(rtts, float64(d.Microseconds())/1000)
+				}
 			}
-		}
-		s := prober.Summarize(name, rtts, 3)
-		if s.Loss < 1 {
-			ok++
-			parts = append(parts, fmt.Sprintf("%s %.0fms", name, s.Avg))
-		} else {
-			parts = append(parts, name+" 超时")
-		}
+			s := prober.Summarize(sp.name, rtts, 3)
+			if s.Loss < 1 {
+				results[i] = probeOut{ok: true, text: fmt.Sprintf("%s %.0fms", sp.name, s.Avg)}
+			} else {
+				results[i] = probeOut{ok: false, text: sp.name + " 超时"}
+			}
+		}(i, sp)
 	}
-	intl := false
-	if _, err := prober.TCPPing("1.1.1.1", 443, 3*time.Second); err == nil {
-		intl = true
+
+	// Check IPv4 & IPv6 international outbound concurrently with backhaul probes.
+	var intl4, intl6 bool
+	var intl4Ms, intl6Ms float64
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if d, err := prober.TCPPing("1.1.1.1", 443, 3*time.Second); err == nil {
+			intl4 = true
+			intl4Ms = float64(d.Microseconds()) / 1000
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if d, err := prober.TCPPing("2606:4700:4700::1111", 443, 3*time.Second); err == nil {
+			intl6 = true
+			intl6Ms = float64(d.Microseconds()) / 1000
+		}
+	}()
+	wg.Wait()
+
+	okN, total := 0, len(results)
+	parts := make([]string, 0, total)
+	for _, r := range results {
+		if r.ok {
+			okN++
+		}
+		parts = append(parts, r.text)
 	}
+	intl := intl4 || intl6
 	switch {
 	case total == 0:
-	case ok == 0 && intl:
+	case okN == 0 && intl:
 		add("回程", "fail", "国内目标全部不通但国外正常，IP 很可能被封："+strings.Join(parts, "，"))
-	case ok == 0:
+	case okN == 0:
 		add("回程", "fail", "全部不通，且国外也不通，检查 VPS 网络："+strings.Join(parts, "，"))
-	case ok < total:
+	case okN < total:
 		add("回程", "warn", strings.Join(parts, "，"))
 	default:
 		add("回程", "ok", strings.Join(parts, "，"))
 	}
-	if !intl {
-		add("出站", "fail", "无法连接 1.1.1.1:443")
+	switch {
+	case !intl:
+		add("出站", "fail", "IPv4 / IPv6 均无法连接 1.1.1.1:443")
+	case intl4 && intl6:
+		add("出站", "ok", fmt.Sprintf("IPv4 %.0f ms · IPv6 %.0f ms", intl4Ms, intl6Ms))
+	case intl4:
+		add("出站", "ok", fmt.Sprintf("IPv4 %.0f ms · IPv6 不可用", intl4Ms))
+	default:
+		add("出站", "warn", fmt.Sprintf("仅 IPv6 可用（%.0f ms），IPv4 不通", intl6Ms))
 	}
 
-	// DNS
+	// DNS with resolution latency
 	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	dnsStart := time.Now()
 	if _, err := net.DefaultResolver.LookupHost(c, "www.apple.com"); err != nil {
 		add("DNS", "fail", err.Error())
 	} else {
-		add("DNS", "ok", "解析正常")
+		dnsMs := time.Since(dnsStart).Milliseconds()
+		if dnsMs > 500 {
+			add("DNS", "warn", fmt.Sprintf("解析较慢（%d ms）", dnsMs))
+		} else {
+			add("DNS", "ok", fmt.Sprintf("解析正常（%d ms）", dnsMs))
+		}
 	}
 	cancel()
 
-	// clock skew matters for Reality / VMess
-	if resp, _, err := get(ctx, "https://www.cloudflare.com/cdn-cgi/trace", true); err == nil {
-		if t, err := time.Parse(time.RFC1123, resp.Header.Get("Date")); err == nil {
-			skew := time.Since(t).Round(time.Second)
-			if skew < 0 {
-				skew = -skew
+	// clock skew matters for Reality / VMess; try Cloudflare then Google as fallback.
+	clockChecked := false
+	for _, u := range []string{"https://www.cloudflare.com/cdn-cgi/trace", "https://www.google.com/generate_204"} {
+		if resp, _, err := get(ctx, u, true); err == nil {
+			if t, err := time.Parse(time.RFC1123, resp.Header.Get("Date")); err == nil {
+				clockChecked = true
+				skew := time.Since(t).Round(time.Second)
+				if skew < 0 {
+					skew = -skew
+				}
+				switch {
+				case skew > 90*time.Second:
+					add("时间", "fail", "系统时间偏差 "+skew.String()+"，Reality 握手会失败")
+				case skew > 30*time.Second:
+					add("时间", "warn", "系统时间偏差 "+skew.String()+"，建议同步 NTP")
+				default:
+					add("时间", "ok", "偏差 "+skew.String())
+				}
+				break
 			}
-			if skew > 90*time.Second {
-				add("时间", "fail", "系统时间偏差 "+skew.String()+"，Reality 握手会失败")
-			} else {
-				add("时间", "ok", "偏差 "+skew.String())
-			}
+		}
+	}
+	if !clockChecked {
+		add("时间", "warn", "无法获取参考时间，跳过时钟偏差检查")
+	}
+
+	// network stack (BBR + live NIC qdisc)
+	ns := NetStatus()
+	if ns.Congestion != "" {
+		liveQ := ns.LiveQdisc
+		if liveQ == "" {
+			liveQ = ns.Qdisc
+		}
+		switch {
+		case ns.Congestion != "bbr":
+			add("网络优化", "warn", fmt.Sprintf("当前为 %s / %s，建议在「网络优化」中开启 BBR + fq", ns.Congestion, liveQ))
+		case ns.LiveQdisc != "" && ns.LiveQdisc != "noqueue" && ns.Qdisc != "" && ns.LiveQdisc != ns.Qdisc:
+			add("网络优化", "warn", fmt.Sprintf("BBR 已开启，但网卡 %s 队列仍为 %s（默认 %s），重新应用即可实时刷新", ns.Iface, ns.LiveQdisc, ns.Qdisc))
+		default:
+			add("网络优化", "ok", fmt.Sprintf("%s · %s%s", ns.Congestion, liveQ, func() string {
+				if ns.Tuned {
+					return "（已应用面板调优）"
+				}
+				return ""
+			}()))
 		}
 	}
 
 	// resources
 	m, sys := a.Col.Sample(), a.Col.System()
-	if sys.DiskTotal > 0 && float64(m.DiskUsed)/float64(sys.DiskTotal) > 0.95 {
-		add("磁盘", "fail", "磁盘使用率超过 95%")
-	}
-	if sys.MemTotal > 0 && float64(m.MemUsed)/float64(sys.MemTotal) > 0.95 {
-		add("内存", "warn", "内存使用率超过 95%")
+	if sys.MemTotal > 0 || sys.DiskTotal > 0 {
+		memPct, diskPct := 0.0, 0.0
+		if sys.MemTotal > 0 {
+			memPct = float64(m.MemUsed) * 100 / float64(sys.MemTotal)
+		}
+		if sys.DiskTotal > 0 {
+			diskPct = float64(m.DiskUsed) * 100 / float64(sys.DiskTotal)
+		}
+		lvl := "ok"
+		if diskPct >= 95 || memPct >= 95 {
+			lvl = "fail"
+		} else if diskPct >= 85 || memPct >= 85 {
+			lvl = "warn"
+		}
+		add("资源", lvl, fmt.Sprintf("内存 %.0f%% · 磁盘 %.0f%% · 负载 %.2f", memPct, diskPct, m.Load1))
 	}
 
 	// recent logs

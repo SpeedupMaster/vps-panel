@@ -30,12 +30,13 @@ type RealityCandidate struct {
 	CDNBy string `json:"cdn_by,omitempty"`
 }
 
-// DefaultRealityCandidates are well-known sites that usually satisfy Reality's
-// requirements; the agent tests them from the VPS itself.
+// DefaultRealityCandidates balances low-latency self-hosted (non-CDN) TLS 1.3 + H2
+// domains across US/EU/Asia alongside a few major global reference sites.
 var DefaultRealityCandidates = []string{
-	"www.microsoft.com", "www.apple.com", "www.amazon.com", "www.cloudflare.com", "www.nvidia.com",
-	"www.amd.com", "www.intel.com", "www.samsung.com", "www.tesla.com", "www.oracle.com",
-	"dl.google.com", "www.yahoo.co.jp", "www.lovelive-anime.jp", "addons.mozilla.org", "www.speedtest.net",
+	"www.apple.com", "www.icloud.com", "dl.google.com", "github.com",
+	"www.bing.com", "www.microsoft.com", "www.yahoo.co.jp", "www.lovelive-anime.jp",
+	"www.sony.jp", "www.hetzner.com", "www.debian.org", "archlinux.org",
+	"www.kernel.org", "www.samsung.com", "www.oracle.com", "www.nvidia.com",
 }
 
 func RealityScan(ctx context.Context, candidates string, out func(string)) []RealityCandidate {
@@ -48,7 +49,7 @@ func RealityScan(ctx context.Context, candidates string, out func(string)) []Rea
 	}
 	res := make([]RealityCandidate, len(list))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 5)
+	sem := make(chan struct{}, 8)
 	for i, d := range list {
 		wg.Add(1)
 		sem <- struct{}{}

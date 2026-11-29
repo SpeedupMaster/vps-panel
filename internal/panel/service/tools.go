@@ -125,9 +125,20 @@ func (p *Panel) releaseIperfPort(port int) {
 
 // RunIperf starts iperf3 on the target as server and on the source as client.
 func (p *Panel) RunIperf(from, to uint) (uint64, error) {
+	return p.RunIperfWith(from, to, "download", 4)
+}
+
+// RunIperfWith starts an iperf3 test with explicit direction (download|upload|both) and stream count (1..8).
+func (p *Panel) RunIperfWith(from, to uint, mode string, streams int) (uint64, error) {
 	var dst store.Server
 	if err := p.St.R().First(&dst, to).Error; err != nil || dst.IPv4 == "" {
 		return 0, errors.New("对端没有 IPv4")
+	}
+	if mode != "upload" && mode != "both" {
+		mode = "download"
+	}
+	if streams < 1 || streams > 8 {
+		streams = 4
 	}
 	portNum, err := p.allocIperfPort()
 	if err != nil {
@@ -141,7 +152,10 @@ func (p *Panel) RunIperf(from, to uint) (uint64, error) {
 	if p.Hub.Online(to) {
 		time.Sleep(150 * time.Millisecond)
 	}
-	t, err := p.CreateTask(from, proto.TaskIperf, map[string]string{"host": dst.IPv4, "port": port, "peer": strconv.Itoa(int(to))}, nil, 90, "")
+	t, err := p.CreateTask(from, proto.TaskIperf, map[string]string{
+		"host": dst.IPv4, "port": port, "peer": strconv.Itoa(int(to)),
+		"mode": mode, "streams": strconv.Itoa(streams),
+	}, nil, 90, "")
 	if err != nil {
 		p.releaseIperfPort(portNum)
 		return 0, err
@@ -320,16 +334,41 @@ func toolSummary(tool string, data []byte) string {
 		return strings.Join(parts, "，")
 	case "speedtest":
 		var s struct {
-			DownMbps float64 `json:"down_mbps"`
-			UpMbps   float64 `json:"up_mbps"`
-			PingMs   float64 `json:"ping_ms"`
+			Colo           string  `json:"colo"`
+			DownMbps       float64 `json:"down_mbps"`
+			UpMbps         float64 `json:"up_mbps"`
+			SingleDownMbps float64 `json:"single_down_mbps"`
+			PingMs         float64 `json:"ping_ms"`
 		}
 		_ = json.Unmarshal(data, &s)
-		return fmt.Sprintf("↓%.0f ↑%.0f Mbps，%.0f ms", s.DownMbps, s.UpMbps, s.PingMs)
+		out := fmt.Sprintf("↓%.0f ↑%.0f Mbps", s.DownMbps, s.UpMbps)
+		if s.SingleDownMbps > 0 {
+			out += fmt.Sprintf("（单流 %.0f）", s.SingleDownMbps)
+		}
+		out += fmt.Sprintf("，%.0f ms", s.PingMs)
+		if s.Colo != "" {
+			out += " · " + s.Colo
+		}
+		return out
 	case "iperf":
-		var s struct{ Mbps float64 }
+		var s struct {
+			Mbps     float64 `json:"mbps"`
+			DownMbps float64 `json:"down_mbps"`
+			UpMbps   float64 `json:"up_mbps"`
+			Mode     string  `json:"mode"`
+			Streams  int     `json:"streams"`
+		}
 		_ = json.Unmarshal(data, &s)
-		return fmt.Sprintf("%.0f Mbps", s.Mbps)
+		switch s.Mode {
+		case "both":
+			return fmt.Sprintf("↓%.0f ↑%.0f Mbps", s.DownMbps, s.UpMbps)
+		case "upload":
+			return fmt.Sprintf("↑%.0f Mbps", s.UpMbps)
+		case "download":
+			return fmt.Sprintf("↓%.0f Mbps", s.DownMbps)
+		default:
+			return fmt.Sprintf("%.0f Mbps", s.Mbps)
+		}
 	case "diagnose":
 		var items []struct{ Level, Name string }
 		_ = json.Unmarshal(data, &items)

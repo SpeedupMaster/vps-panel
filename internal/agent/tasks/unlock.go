@@ -7,13 +7,15 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 type UnlockItem struct {
-	Name   string `json:"name"`
-	Status string `json:"status"` // yes | partial | no | unknown
-	Region string `json:"region,omitempty"`
-	Detail string `json:"detail,omitempty"`
+	Name      string `json:"name"`
+	Status    string `json:"status"` // yes | partial | no | unknown
+	Region    string `json:"region,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	LatencyMs int    `json:"latency_ms,omitempty"`
 }
 
 var (
@@ -39,7 +41,10 @@ func Unlock(ctx context.Context, out func(string)) []UnlockItem {
 	checks := []func(context.Context) UnlockItem{
 		checkNetflix,
 		func(ctx context.Context) UnlockItem {
-			return probeUnlock(ctx, "YouTube Premium", "https://www.youtube.com/premium", true, "", func(resp *http.Response, body string) (string, string, string) {
+			// SOCS=CAI is Google's standard minimal consent cookie, preventing EU consent redirects from masking region.
+			return probeUnlockHeaders(ctx, "YouTube Premium", "https://www.youtube.com/premium", true, "", map[string]string{
+				"Cookie": "SOCS=CAI",
+			}, func(resp *http.Response, body string) (string, string, string) {
 				finalURL := ""
 				if resp.Request != nil && resp.Request.URL != nil {
 					finalURL = resp.Request.URL.String()
@@ -55,7 +60,9 @@ func Unlock(ctx context.Context, out func(string)) []UnlockItem {
 			})
 		},
 		func(ctx context.Context) UnlockItem {
-			return probeUnlock(ctx, "Gemini", "https://gemini.google.com/", true, "请求失败", func(_ *http.Response, body string) (string, string, string) {
+			return probeUnlockHeaders(ctx, "Gemini", "https://gemini.google.com/", true, "请求失败", map[string]string{
+				"Cookie": "SOCS=CAI",
+			}, func(_ *http.Response, body string) (string, string, string) {
 				return geminiVerdict(body)
 			})
 		},
@@ -74,20 +81,35 @@ func Unlock(ctx context.Context, out func(string)) []UnlockItem {
 	var wg sync.WaitGroup
 	for i, c := range checks {
 		wg.Add(1)
-		go func(i int, c func(context.Context) UnlockItem) { defer wg.Done(); res[i] = c(ctx) }(i, c)
+		go func(i int, c func(context.Context) UnlockItem) {
+			defer wg.Done()
+			start := time.Now()
+			it := c(ctx)
+			if it.LatencyMs == 0 {
+				it.LatencyMs = int(time.Since(start).Milliseconds())
+			}
+			res[i] = it
+		}(i, c)
 	}
 	wg.Wait()
 	for _, r := range res {
-		out(fmt.Sprintf("%-16s %-8s %s %s\n", r.Name, r.Status, r.Region, r.Detail))
+		out(fmt.Sprintf("%-16s %-8s %-4s %4dms  %s\n", r.Name, r.Status, r.Region, r.LatencyMs, r.Detail))
 	}
 	return res
 }
 
 func probeUnlock(ctx context.Context, name, rawURL string, follow bool, errDetail string, eval func(*http.Response, string) (string, string, string)) UnlockItem {
+	return probeUnlockHeaders(ctx, name, rawURL, follow, errDetail, nil, eval)
+}
+
+func probeUnlockHeaders(ctx context.Context, name, rawURL string, follow bool, errDetail string, headers map[string]string, eval func(*http.Response, string) (string, string, string)) UnlockItem {
 	it := UnlockItem{Name: name, Status: "unknown"}
-	resp, body, err := get(ctx, rawURL, follow)
+	resp, body, err := getWithHeaders(ctx, rawURL, follow, headers)
 	if err != nil {
 		it.Detail = errDetail
+		if it.Detail == "" {
+			it.Detail = errText(err)
+		}
 		return it
 	}
 	it.Status, it.Region, it.Detail = eval(resp, body)
@@ -116,13 +138,28 @@ func netflixVerdict(r1Code int, r1Loc, r1Body string, r2Code int) (status, regio
 
 func checkNetflix(ctx context.Context) UnlockItem {
 	it := UnlockItem{Name: "Netflix", Status: "unknown"}
-	r1, body1, err1 := get(ctx, "https://www.netflix.com/title/81280792", false)
-	r2, _, err2 := get(ctx, "https://www.netflix.com/title/70143836", false)
+	var (
+		r1, r2       *http.Response
+		body1, body2 string
+		err1, err2   error
+		wg           sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() { defer wg.Done(); r1, body1, err1 = get(ctx, "https://www.netflix.com/title/81280792", false) }()
+	go func() { defer wg.Done(); r2, body2, err2 = get(ctx, "https://www.netflix.com/title/70143836", false) }()
+	wg.Wait()
 	if err1 != nil || err2 != nil {
 		it.Detail = "请求失败"
 		return it
 	}
 	it.Status, it.Region, it.Detail = netflixVerdict(r1.StatusCode, r1.Header.Get("Location"), body1, r2.StatusCode)
+	if it.Region == "" && r2 != nil {
+		if m := reNFRegion.FindStringSubmatch(r2.Header.Get("Location")); m != nil {
+			it.Region = strings.ToUpper(m[1])
+		} else if m := reCountry.FindStringSubmatch(body2); m != nil {
+			it.Region = m[1]
+		}
+	}
 	return it
 }
 
@@ -162,21 +199,49 @@ func cfTraceLoc(ctx context.Context, rawURL string) string {
 	return ""
 }
 
+func chatGPTVerdict(apiCode int, apiBody string, iosCode int, iosBody string) (status, detail string) {
+	if strings.Contains(apiBody, "unsupported_country") || apiCode == http.StatusUnavailableForLegalReasons {
+		return "no", "地区不支持"
+	}
+	if apiCode == http.StatusForbidden {
+		return "no", "IP 被拒绝访问 (HTTP 403)"
+	}
+	if apiCode >= 400 {
+		return "unknown", fmt.Sprintf("HTTP %d", apiCode)
+	}
+	if strings.Contains(iosBody, "VPN") || strings.Contains(iosBody, "disallowed_isp") {
+		return "partial", "网页可用，App 被识别为 VPN"
+	}
+	if iosCode == http.StatusForbidden && strings.Contains(strings.ToLower(iosBody), "blocked") {
+		return "partial", "网页可用，App 受限"
+	}
+	return "yes", ""
+}
+
 func checkChatGPT(ctx context.Context) UnlockItem {
-	it := UnlockItem{Name: "ChatGPT", Status: "unknown", Region: cfTraceLoc(ctx, "https://chatgpt.com/cdn-cgi/trace")}
-	_, body, err := get(ctx, "https://api.openai.com/compliance/cookie_requirements", true)
-	if err != nil {
+	it := UnlockItem{Name: "ChatGPT", Status: "unknown"}
+	var (
+		loc            string
+		r1, r2         *http.Response
+		body1, body2   string
+		err1           error
+		wg             sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() { defer wg.Done(); loc = cfTraceLoc(ctx, "https://chatgpt.com/cdn-cgi/trace") }()
+	go func() { defer wg.Done(); r1, body1, err1 = get(ctx, "https://api.openai.com/compliance/cookie_requirements", true) }()
+	go func() { defer wg.Done(); r2, body2, _ = get(ctx, "https://ios.chat.openai.com/", true) }()
+	wg.Wait()
+	it.Region = loc
+	if err1 != nil || r1 == nil {
+		it.Detail = "请求失败"
 		return it
 	}
-	_, body2, _ := get(ctx, "https://ios.chat.openai.com/", true)
-	switch {
-	case strings.Contains(body, "unsupported_country"):
-		it.Status, it.Detail = "no", "地区不支持"
-	case strings.Contains(body2, "VPN"):
-		it.Status, it.Detail = "partial", "网页可用，App 被识别为 VPN"
-	default:
-		it.Status = "yes"
+	iosCode := 0
+	if r2 != nil {
+		iosCode = r2.StatusCode
 	}
+	it.Status, it.Detail = chatGPTVerdict(r1.StatusCode, body1, iosCode, body2)
 	return it
 }
 
