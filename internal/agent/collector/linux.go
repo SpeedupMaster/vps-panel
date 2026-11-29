@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -174,5 +175,70 @@ func (c *Collector) System() proto.SystemInfo {
 	s.Congestion = readFirst("/proc/sys/net/ipv4/tcp_congestion_control")
 	s.Qdisc = readFirst("/proc/sys/net/core/default_qdisc")
 	s.AvailCC = readFirst("/proc/sys/net/ipv4/tcp_available_congestion_control")
+	s.NetTuned, s.NetProfile = readNetTunedState()
+	s.LiveQdisc = readDefaultLiveQdisc()
 	return s
+}
+
+func readNetTunedState() (bool, string) {
+	b, err := os.ReadFile("/etc/sysctl.d/99-vpspanel.conf")
+	if err != nil {
+		return false, ""
+	}
+	first, _, _ := strings.Cut(string(b), "\n")
+	if _, after, ok := strings.Cut(first, "profile="); ok {
+		for i, r := range after {
+			if r == ' ' || r == ';' || r == '；' || r == ',' || r == '\r' {
+				return true, after[:i]
+			}
+		}
+		return true, strings.TrimSpace(after)
+	}
+	return true, ""
+}
+
+func readDefaultLiveQdisc() string {
+	b, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return ""
+	}
+	iface := ""
+	for i, line := range strings.Split(string(b), "\n") {
+		if i == 0 {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) >= 4 && f[1] == "00000000" {
+			flags, _ := strconv.ParseUint(f[3], 16, 32)
+			if flags&1 != 0 {
+				iface = f[0]
+				break
+			}
+		}
+	}
+	if iface == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", iface).Output()
+	if err != nil {
+		return ""
+	}
+	var root, leaf string
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "qdisc" {
+			continue
+		}
+		if slices.Contains(f, "root") {
+			root = f[1]
+		} else if leaf == "" {
+			leaf = f[1]
+		}
+	}
+	if root == "mq" && leaf != "" {
+		return leaf
+	}
+	return root
 }

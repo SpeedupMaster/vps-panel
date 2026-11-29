@@ -182,6 +182,9 @@ func (p *Panel) sample(serverID uint, target string, maxAge int64) (proto.ProbeS
 	return s, true
 }
 
+// BackhaulAvg returns the mean latency (ms) over answering backhaul targets.
+func (p *Panel) BackhaulAvg(serverID uint) float64 { return p.backhaulAvg(serverID) }
+
 // backhaulAvg is the mean latency over answering backhaul targets.
 func (p *Panel) backhaulAvg(serverID uint) float64 {
 	ps := p.probeStore()

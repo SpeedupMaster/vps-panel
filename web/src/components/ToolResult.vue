@@ -1,7 +1,8 @@
 <script setup>
 // Renders a saved tool result (store.ToolResult) by tool type.
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { bytes } from '../format'
+import { CATEGORIES, CATEGORY_MAP, PROFILE_LABEL, formatSysctlVal, parseTuneChanges, sysctlMeta } from '../netTune'
 import ServiceIcon from './ServiceIcon.vue'
 
 const props = defineProps({ tool: { type: String, required: true }, data: { type: [String, Object, Array], default: null } })
@@ -76,14 +77,26 @@ const realityVerdict = (c) => (c.ok ? '可用' : c.cdn ? '走 CDN' : c.redirect 
 const realityReason = (c) => (c.ok ? '' : c.cdn ? c.cdn_by || '' : c.redirect ? '→ ' + c.redirect.replace(/^跳转到\s*/, '') : c.error || '')
 const hsClass = (v) => (!v ? '' : v < 50 ? 'ok-text' : v < 200 ? '' : 'warn-text')
 
-// ---------- net status ----------
-const byteKeys = new Set(['net.core.rmem_max', 'net.core.wmem_max'])
-const tripleKeys = new Set(['net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem'])
-function sysctlHint(k, v) {
-  if (byteKeys.has(k) && /^\d+$/.test(v)) return bytes(Number(v), 0)
-  if (tripleKeys.has(k)) return v.split(' ').map((x) => bytes(Number(x), 0)).join(' / ')
-  return ''
-}
+// ---------- net status & tune net ----------
+const sysctlHint = (k, v) => formatSysctlVal(k, v)
+const tuneFilter = ref('changed') // 'changed' | 'all'
+const tuneCat = ref('all')
+
+const tuneChanges = computed(() => (props.tool === 'tune_net' ? parseTuneChanges(d.value) : []))
+const tuneChangedCount = computed(() => tuneChanges.value.filter((c) => c.changed).length)
+const tuneFiltered = computed(() => {
+  let list = tuneChanges.value
+  if (tuneFilter.value === 'changed') list = list.filter((c) => c.changed)
+  if (tuneCat.value !== 'all') list = list.filter((c) => c.category === tuneCat.value)
+  return list
+})
+const netStatusRows = computed(() => {
+  if (props.tool !== 'net_status' || !d.value?.values) return []
+  return Object.entries(d.value.values).map(([k, v]) => {
+    const m = sysctlMeta(k)
+    return { key: k, value: v, name: m.name, cat: m.cat, hint: sysctlHint(k, v) }
+  })
+})
 </script>
 
 <template>
@@ -238,23 +251,41 @@ function sysctlHint(k, v) {
   <!-- 网络状态 -->
   <div v-else-if="tool === 'net_status' && d.values" class="res">
     <div v-if="!d.supported" class="banner warn">{{ d.reason || '这台机器不支持修改拥塞控制' }}</div>
+    <div v-else-if="d.live_qdisc && d.qdisc && d.live_qdisc !== d.qdisc && d.live_qdisc !== 'noqueue'" class="banner warn">
+      运行网卡 {{ d.iface || '' }} 当前队列为 <code class="mono">{{ d.live_qdisc }}</code>，与默认配置 <code class="mono">{{ d.qdisc }}</code> 不一致；在「网络优化」应用一次即可即时刷新，无需重启。
+    </div>
     <div class="stats">
-      <div class="stat"><span class="s-label">拥塞控制</span><span :class="['s-val', d.congestion === 'bbr' ? 'ok-text' : 'warn-text']">{{ d.congestion || '—' }}</span></div>
-      <div class="stat"><span class="s-label">队列</span><span class="s-val">{{ d.qdisc || '—' }}</span></div>
-      <div class="stat"><span class="s-label">面板优化</span><span :class="['s-val', d.tuned ? 'ok-text' : 'muted']">{{ d.tuned ? '已应用' : '未应用' }}</span></div>
+      <div class="stat">
+        <span class="s-label">拥塞控制</span>
+        <span :class="['s-val', d.congestion === 'bbr' ? 'ok-text' : 'warn-text']">{{ d.congestion || '—' }}<small v-if="d.bbr_version && d.congestion === 'bbr'"> {{ d.bbr_version }}</small></span>
+      </div>
+      <div class="stat">
+        <span class="s-label">运行队列</span>
+        <span class="s-val">{{ d.live_qdisc || d.qdisc || '—' }}<small v-if="d.iface"> · {{ d.iface }}</small></span>
+      </div>
+      <div class="stat">
+        <span class="s-label">面板优化</span>
+        <span :class="['s-val', d.tuned ? 'ok-text' : 'muted']">{{ d.tuned ? (PROFILE_LABEL[d.profile] ? `已应用 (${PROFILE_LABEL[d.profile]})` : '已应用') : '未应用' }}</span>
+      </div>
+      <div v-if="d.mem_total" class="stat">
+        <span class="s-label">主机内存</span>
+        <span class="s-val">{{ bytes(d.mem_total, 0) }}</span>
+      </div>
     </div>
     <div class="kv">
       <span>内核</span><span class="mono">{{ d.kernel || '—' }}</span>
       <span>虚拟化</span><span>{{ d.virt || '—' }}</span>
+      <span>默认队列</span><span class="mono">{{ d.qdisc || '—' }}</span>
       <span>可用算法</span><span class="mono">{{ d.available || '—' }}</span>
     </div>
     <div class="table-wrap">
       <table class="plain">
-        <thead><tr><th>sysctl</th><th>当前值</th></tr></thead>
+        <thead><tr><th>参数</th><th>说明</th><th>当前值</th></tr></thead>
         <tbody>
-          <tr v-for="(v, k) in d.values" :key="k">
-            <td class="mono small">{{ k }}</td>
-            <td class="mono small">{{ v || '—' }}<span v-if="sysctlHint(k, v)" class="muted"> （{{ sysctlHint(k, v) }}）</span></td>
+          <tr v-for="row in netStatusRows" :key="row.key">
+            <td class="mono small">{{ row.key }}</td>
+            <td class="small muted">{{ row.name }}</td>
+            <td class="mono small">{{ row.value || '—' }}<span v-if="row.hint" class="muted">（{{ row.hint }}）</span></td>
           </tr>
         </tbody>
       </table>
@@ -262,9 +293,58 @@ function sysctlHint(k, v) {
   </div>
 
   <!-- 网络优化 -->
-  <div v-else-if="tool === 'tune_net' && d.diff" class="res">
-    <div class="small muted">{{ d.applied ? '已应用' : '预览（未应用）' }}</div>
-    <pre class="pre light">{{ (d.diff || []).join('\n') || '无需修改' }}</pre>
+  <div v-else-if="tool === 'tune_net' && (d.changes || d.diff)" class="res">
+    <div class="sum tune-bar">
+      <span :class="['tag', d.applied ? 'ok' : 'info']">{{ d.applied ? '已应用生效' : '预览（未写入）' }}</span>
+      <span v-if="d.profile" class="tag">{{ PROFILE_LABEL[d.profile] || d.profile }}</span>
+      <span v-if="d.qdisc" class="tag">BBR + {{ d.qdisc }}</span>
+      <span v-if="d.max_buf_bytes" class="small muted mono">BDP {{ bytes(d.bdp_bytes, 1) }} → 缓冲上限 {{ bytes(d.max_buf_bytes, 0) }}</span>
+      <span v-if="d.mem_capped" class="tag warn">已按内存上限收紧</span>
+      <span v-if="d.live_qdisc_applied" class="tag ok">网卡队列已实时生效</span>
+      <span class="spacer" />
+      <span class="small muted">{{ tuneChangedCount }} 项变动<template v-if="tuneChanges.length > tuneChangedCount"> / 共 {{ tuneChanges.length }} 项</template></span>
+    </div>
+
+    <div v-if="tuneChanges.length" class="tune-filters">
+      <div class="pill-tabs">
+        <button type="button" :class="['p-tab', { on: tuneFilter === 'changed' }]" @click="tuneFilter = 'changed'">仅看变动 ({{ tuneChangedCount }})</button>
+        <button type="button" :class="['p-tab', { on: tuneFilter === 'all' }]" @click="tuneFilter = 'all'">全部参数 ({{ tuneChanges.length }})</button>
+      </div>
+      <div class="pill-tabs">
+        <button type="button" :class="['p-tab', { on: tuneCat === 'all' }]" @click="tuneCat = 'all'">全部分类</button>
+        <button v-for="c in CATEGORIES" :key="c.id" type="button" :class="['p-tab', { on: tuneCat === c.id }]" @click="tuneCat = c.id">{{ c.label }}</button>
+      </div>
+    </div>
+
+    <div v-if="!tuneChanges.length || (tuneFilter === 'changed' && tuneChangedCount === 0)" class="tune-ok">
+      所有受管参数均已符合目标方案，无需修改。
+    </div>
+    <div v-else-if="!tuneFiltered.length" class="tune-ok">该分类下没有待变动项。</div>
+    <div v-else class="table-wrap">
+      <table class="plain tune-tbl">
+        <thead><tr><th>参数</th><th>当前值</th><th>目标值</th></tr></thead>
+        <tbody>
+          <tr v-for="c in tuneFiltered" :key="c.key" :class="{ dim: !c.changed }">
+            <td>
+              <div class="t-key">
+                <span class="mono small">{{ c.key }}</span>
+                <span v-if="c.liveOnly" class="tag info">实时</span>
+                <span v-else-if="tuneCat === 'all'" class="cat-badge">{{ CATEGORY_MAP[c.category]?.label }}</span>
+              </div>
+              <div v-if="c.name && c.name !== c.key" class="small muted">{{ c.name }}</div>
+            </td>
+            <td class="mono small">
+              <span :class="{ 'del-val': c.changed }">{{ c.current || '—' }}</span>
+              <span v-if="sysctlHint(c.key, c.current)" class="muted">（{{ sysctlHint(c.key, c.current) }}）</span>
+            </td>
+            <td class="mono small">
+              <span :class="c.changed ? 'add-val' : 'muted'">{{ c.target || '—' }}</span>
+              <span v-if="sysctlHint(c.key, c.target)" class="muted">（{{ sysctlHint(c.key, c.target) }}）</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </div>
 
   <pre v-else class="pre light">{{ typeof d === 'string' ? d : JSON.stringify(d, null, 2) }}</pre>
@@ -321,4 +401,17 @@ table.plain tr.dim td { color: var(--c-muted); }
 .ok-text { color: var(--c-primary); }
 .bad-text { color: var(--c-danger); }
 .warn-text { color: var(--c-warning); }
+
+.tune-bar { row-gap: 6px; }
+.tune-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.pill-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.p-tab { height: 26px; padding: 0 10px; border-radius: 4px; border: 1px solid var(--c-border); background: #fff; color: var(--c-text-2); font: inherit; font-size: 12px; cursor: pointer; transition: background-color .15s, border-color .15s, color .15s; }
+.p-tab:hover { border-color: var(--c-border-strong); color: var(--c-text); }
+.p-tab.on { border-color: var(--c-primary); background: var(--c-primary-soft); color: var(--c-primary); font-weight: 500; }
+.tune-ok { padding: 14px 16px; border-radius: 6px; background: var(--c-surface); color: var(--c-text-2); font-size: 13px; }
+.tune-tbl td { vertical-align: top; }
+.t-key { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cat-badge { font-size: 11px; color: var(--c-muted); background: var(--c-surface); padding: 1px 6px; border-radius: 3px; }
+.del-val { color: var(--c-muted); text-decoration: line-through; }
+.add-val { color: var(--c-primary); font-weight: 600; }
 </style>

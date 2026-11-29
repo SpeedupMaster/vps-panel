@@ -90,6 +90,9 @@ type SystemInfo struct {
 	Congestion string `json:"congestion"` // current tcp_congestion_control
 	Qdisc      string `json:"qdisc"`
 	AvailCC    string `json:"avail_cc"`
+	LiveQdisc  string `json:"live_qdisc,omitempty"`
+	NetTuned   bool   `json:"net_tuned,omitempty"`
+	NetProfile string `json:"net_profile,omitempty"`
 }
 
 type Metrics struct {

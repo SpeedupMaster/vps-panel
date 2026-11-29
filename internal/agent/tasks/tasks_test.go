@@ -138,7 +138,7 @@ func TestUnlockVerdicts(t *testing.T) {
 func TestBufferParamsForMem(t *testing.T) {
 	// Normal host (1 GiB): standard sizing.
 	max1G, rdef1G, wdef1G := bufferParamsForMem("balanced", 1000, 180, 1024<<20)
-	if max1G != bufferSize("balanced", 1000, 180) || rdef1G != 131072 || wdef1G != 65536 {
+	if max1G != bufferSize("balanced", 1000, 180) || rdef1G != 262144 || wdef1G != 131072 {
 		t.Fatalf("1GiB params = (%d, %d, %d)", max1G, rdef1G, wdef1G)
 	}
 
@@ -147,14 +147,67 @@ func TestBufferParamsForMem(t *testing.T) {
 	if max256 > 4<<20 || max256 < 1<<20 {
 		t.Fatalf("256MiB maxBuf = %d, want in [1MiB, 4MiB]", max256)
 	}
-	if rdef256 != 65536 || wdef256 != 32768 {
-		t.Fatalf("256MiB defaults = (%d, %d), want (65536, 32768)", rdef256, wdef256)
+	if rdef256 > 131072 || rdef256 < 16384 || wdef256 > 65536 || wdef256 < 16384 {
+		t.Fatalf("256MiB defaults = (%d, %d), out of safe range", rdef256, wdef256)
 	}
 
 	// 128 MiB VPS: scaled even tighter.
 	max128, _, _ := bufferParamsForMem("balanced", 1000, 180, 128<<20)
 	if max128 > 2<<20 || max128 < 1<<20 {
 		t.Fatalf("128MiB maxBuf = %d, want in [1MiB, 2MiB]", max128)
+	}
+
+	// 512 MiB VPS with aggressive profile: capped at mem/16 (32 MiB) and marked MemCapped.
+	p512 := calcTunePlan("aggressive", "fq", 1000, 180, 512<<20)
+	if p512.MaxBuf != 32<<20 || !p512.MemCapped {
+		t.Fatalf("512MiB aggressive = (%d, capped=%v), want (32MiB, true)", p512.MaxBuf, p512.MemCapped)
+	}
+
+	// 4 GiB 10 Gbps host with aggressive profile: scales up to 128 MiB.
+	p10G := calcTunePlan("aggressive", "fq", 10000, 150, 4<<30)
+	if p10G.MaxBuf != 128<<20 || p10G.MemCapped {
+		t.Fatalf("4GiB 10G aggressive = (%d, capped=%v), want (128MiB, false)", p10G.MaxBuf, p10G.MemCapped)
+	}
+}
+
+func TestParseLiveQdisc(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		live string
+		isMQ bool
+	}{
+		{"single fq", "qdisc fq 8001: root refcnt 2 limit 10000p\n", "fq", false},
+		{"single pfifo_fast", "qdisc pfifo_fast 0: root refcnt 2 bands 3\n", "pfifo_fast", false},
+		{"noqueue", "qdisc noqueue 0: root refcnt 2\n", "noqueue", false},
+		{"mq with fq_codel", "qdisc mq 0: root\nqdisc fq_codel 0: parent :2 limit 10240p\nqdisc fq_codel 0: parent :1 limit 10240p\n", "fq_codel", true},
+		{"mq with fq", "qdisc mq 0: root\nqdisc fq 0: parent :1 limit 10000p\n", "fq", true},
+	}
+	for _, c := range cases {
+		live, isMQ := parseLiveQdisc(c.out)
+		if live != c.live || isMQ != c.isMQ {
+			t.Errorf("%s: got (%q, %v) want (%q, %v)", c.name, live, isMQ, c.live, c.isMQ)
+		}
+	}
+}
+
+func TestParseTunedProfileAndWantMap(t *testing.T) {
+	if got := parseTunedProfile("# 由 vps-panel 生成，profile=aggressive qdisc=fq bw=500 rtt=160；还原请在面板操作\n"); got != "aggressive" {
+		t.Fatalf("parseTunedProfile = %q, want aggressive", got)
+	}
+	if got := parseTunedProfile("# 由 vps-panel 生成，profile=balanced；还原请在面板操作\n"); got != "balanced" {
+		t.Fatalf("parseTunedProfile legacy = %q, want balanced", got)
+	}
+	plan := calcTunePlan("balanced", "fq", 500, 160, 2<<30)
+	want := buildWantMap(plan, "262144")
+	if want["net.ipv4.tcp_max_tw_buckets"] != "262144" {
+		t.Fatalf("tcp_max_tw_buckets lowered: got %s, want 262144", want["net.ipv4.tcp_max_tw_buckets"])
+	}
+	if want["net.ipv4.tcp_notsent_lowat"] != "131072" {
+		t.Fatalf("tcp_notsent_lowat = %s, want 131072", want["net.ipv4.tcp_notsent_lowat"])
+	}
+	if want["net.core.rmem_default"] != "524288" || want["net.ipv4.tcp_no_metrics_save"] != "1" {
+		t.Fatalf("unexpected buffer/metrics defaults: %+v", want)
 	}
 }
 

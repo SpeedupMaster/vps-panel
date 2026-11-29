@@ -15,20 +15,21 @@ import (
 
 type serverView struct {
 	*store.Server
-	System   any           `json:"system"`
-	Switches any           `json:"switches"`
-	Latest   any           `json:"latest"`
-	Online   bool          `json:"online"`
-	Roles    []string      `json:"roles"`
-	Usage    service.Usage `json:"usage"`
-	Monthly  float64       `json:"monthly_cost"`
+	System     any           `json:"system"`
+	Switches   any           `json:"switches"`
+	Latest     any           `json:"latest"`
+	Online     bool          `json:"online"`
+	Roles      []string      `json:"roles"`
+	Usage      service.Usage `json:"usage"`
+	Monthly    float64       `json:"monthly_cost"`
+	BackhaulMs float64       `json:"backhaul_ms,omitempty"`
 }
 
 func (a *API) viewWith(sv *store.Server, roles []string, usage service.Usage) serverView {
 	return serverView{
 		Server: sv, System: service.SystemInfo(sv), Switches: service.Switches(sv),
 		Latest: a.P.Latest(sv.ID), Online: a.P.Hub.Online(sv.ID), Roles: roles,
-		Usage: usage, Monthly: service.MonthlyCost(sv),
+		Usage: usage, Monthly: service.MonthlyCost(sv), BackhaulMs: a.P.BackhaulAvg(sv.ID),
 	}
 }
 

@@ -155,7 +155,14 @@ func (p *Panel) syncNetState(t *store.Task, r *proto.TaskResult) {
 	if t.Type != proto.TaskTuneNet && t.Type != proto.TaskRestoreNet && t.Type != proto.TaskNetStatus || r.Data == nil {
 		return
 	}
-	type netState struct{ Congestion, Qdisc, Available string }
+	type netState struct {
+		Congestion string `json:"congestion"`
+		Qdisc      string `json:"qdisc"`
+		LiveQdisc  string `json:"live_qdisc"`
+		Available  string `json:"available"`
+		Tuned      *bool  `json:"tuned"`
+		Profile    string `json:"profile"`
+	}
 	var d struct {
 		netState
 		Status *netState `json:"status"`
@@ -177,6 +184,17 @@ func (p *Panel) syncNetState(t *store.Task, r *proto.TaskResult) {
 	}
 	sys := SystemInfo(&sv)
 	sys.Congestion, sys.Qdisc, sys.AvailCC = ns.Congestion, ns.Qdisc, ns.Available
+	if ns.LiveQdisc != "" {
+		sys.LiveQdisc = ns.LiveQdisc
+	}
+	if ns.Tuned != nil {
+		sys.NetTuned = *ns.Tuned
+		if !*ns.Tuned {
+			sys.NetProfile = ""
+		} else if ns.Profile != "" {
+			sys.NetProfile = ns.Profile
+		}
+	}
 	sj, _ := json.Marshal(sys)
 	p.St.DB.Model(&sv).Update("system_json", string(sj))
 	p.Bus.Publish("server", map[string]any{"id": sv.ID, "system": sys})
@@ -189,6 +207,13 @@ func (p *Panel) afterToolTask(t *store.Task, r *proto.TaskResult) {
 	for name, def := range Tools {
 		if def.Task == t.Type && def.Save {
 			tool = name
+		}
+	}
+	if t.Type == proto.TaskTuneNet {
+		var args map[string]string
+		_ = json.Unmarshal([]byte(t.Args), &args)
+		if args["dry_run"] == "1" {
+			return
 		}
 	}
 	if t.Type == proto.TaskIperf {
@@ -338,6 +363,47 @@ func toolSummary(tool string, data []byte) string {
 			return fmt.Sprintf("%d/%d 个可用，%d 个走 CDN", n, len(cs), cdn)
 		}
 		return fmt.Sprintf("%d/%d 个可用", n, len(cs))
+	case "tune_net":
+		var tr struct {
+			Applied     bool     `json:"applied"`
+			Profile     string   `json:"profile"`
+			Qdisc       string   `json:"qdisc"`
+			MaxBufBytes int      `json:"max_buf_bytes"`
+			Diff        []string `json:"diff"`
+			Changes     []struct {
+				Changed bool `json:"changed"`
+			} `json:"changes"`
+		}
+		_ = json.Unmarshal(data, &tr)
+		profName := map[string]string{"conservative": "保守", "balanced": "均衡", "aggressive": "激进"}[tr.Profile]
+		changed := 0
+		if len(tr.Changes) > 0 {
+			for _, c := range tr.Changes {
+				if c.Changed {
+					changed++
+				}
+			}
+		} else {
+			changed = len(tr.Diff) / 2
+		}
+		var parts []string
+		if profName != "" {
+			parts = append(parts, profName)
+		}
+		q := tr.Qdisc
+		if q == "" {
+			q = "fq"
+		}
+		parts = append(parts, "BBR + "+q)
+		if tr.MaxBufBytes > 0 {
+			parts = append(parts, fmt.Sprintf("缓冲区 %d MB", tr.MaxBufBytes/(1<<20)))
+		}
+		if changed > 0 {
+			parts = append(parts, fmt.Sprintf("改动 %d 项", changed))
+		} else {
+			parts = append(parts, "参数已是最新")
+		}
+		return strings.Join(parts, " · ")
 	}
 	return ""
 }
