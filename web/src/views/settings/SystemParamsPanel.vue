@@ -56,8 +56,10 @@ const groups = {
       N('block_rounds', '判定被封', 3, '连续几轮三网全丢包才标记为疑似被封', '轮'),
       B('probe_peer', 'VPS 互测', false, '每台 VPS 互相 ping，用于新建线路时估算入口→落地延迟'),
     ] },
-    { title: '检测工具', desc: '工具页「IP 质量」使用的第三方数据源。proxycheck.io 和 ip-api.com 无需配置。', fields: [
-      { k: 'ipapi_is_key', label: 'ipapi.is API Key', type: 'secret', def: '', hint: '在 ipapi.is 免费注册获取；留空则跳过该来源。机房 / VPN / 代理 / 滥用标记需要 Key 才会返回' },
+    { title: '检测工具', desc: '工具页「IP 质量」使用的第三方数据源。RDAP 原生检测、proxycheck.io、ipapi.is 与 ip-api.com 无需配置即可直接使用。', fields: [
+      { k: 'ipapi_is_key', label: 'ipapi.is API Key', type: 'secret', def: '', hint: '选填；留空自动走免 Key 免费额度（1000 次/天），填入免费 Key 可避免共享 IP 限流' },
+      { k: 'abuseipdb_key', label: 'AbuseIPDB API Key', type: 'secret', def: '', hint: '选填；在 abuseipdb.com 免费注册获取（1000 次/天），提供权威的历史滥用举报分与举报次数' },
+      { k: 'ip2location_key', label: 'IP2Location.io API Key', type: 'secret', def: '', hint: '选填；在 ip2location.io 免费注册获取（5 万次/月），提供精细用途类型（DCH/ISP/COM）与代理识别' },
     ] },
   ],
   xray: [

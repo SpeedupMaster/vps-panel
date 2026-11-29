@@ -57,7 +57,11 @@ func getWithHeaders(ctx context.Context, rawURL string, follow bool, headers map
 
 // getJSON fetches rawURL and decodes the body into v, treating non-200 as an error.
 func getJSON(ctx context.Context, rawURL string, v any) error {
-	resp, body, err := get(ctx, rawURL, true)
+	return getJSONHeaders(ctx, rawURL, nil, v)
+}
+
+func getJSONHeaders(ctx context.Context, rawURL string, headers map[string]string, v any) error {
+	resp, body, err := getWithHeaders(ctx, rawURL, true, headers)
 	if err != nil {
 		return err
 	}
@@ -65,12 +69,19 @@ func getJSON(ctx context.Context, rawURL string, v any) error {
 		var e struct {
 			Error   string `json:"error"`
 			Message string `json:"message"`
+			Errors  []struct {
+				Detail string `json:"detail"`
+			} `json:"errors"`
 		}
 		_ = json.Unmarshal([]byte(body), &e)
 		if e.Error == "" {
 			e.Error = e.Message
 		}
-		if resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(e.Error), "api key") {
+		if e.Error == "" && len(e.Errors) > 0 {
+			e.Error = e.Errors[0].Detail
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+			(strings.Contains(strings.ToLower(e.Error), "api key") || strings.Contains(strings.ToLower(e.Error), "authentication")) {
 			return fmt.Errorf("API key 无效")
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {

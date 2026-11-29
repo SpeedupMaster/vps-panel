@@ -293,7 +293,9 @@ type Task struct {
 
 // IPQualityKeys is the ip_quality task payload: optional third-party API keys.
 type IPQualityKeys struct {
-	IPAPIIs string `json:"ipapi_is,omitempty"`
+	IPAPIIs     string `json:"ipapi_is,omitempty"`
+	AbuseIPDB   string `json:"abuseipdb,omitempty"`
+	IP2Location string `json:"ip2location,omitempty"`
 }
 
 type Ack struct {

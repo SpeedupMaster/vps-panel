@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,19 +17,23 @@ import (
 )
 
 type IPQualityResult struct {
-	IP        string     `json:"ip"`
-	ASN       string     `json:"asn"`
-	Org       string     `json:"org"`
-	ISP       string     `json:"isp,omitempty"`
-	Reverse   string     `json:"reverse,omitempty"`
-	Country   string     `json:"country"`
-	City      string     `json:"city"`
-	Type      string     `json:"type"`
-	Risk      int        `json:"risk"`
-	Proxy     bool       `json:"proxy"`
-	Blacklist []string   `json:"blacklist"`
-	Checked   int        `json:"checked"`
-	Sources   []IPSource `json:"sources"` // per-provider verdicts; top fields mirror proxycheck.io with fallbacks
+	IP         string     `json:"ip"`
+	ASN        string     `json:"asn"`
+	Org        string     `json:"org"`
+	ISP        string     `json:"isp,omitempty"`
+	Reverse    string     `json:"reverse,omitempty"`
+	Country    string     `json:"country"`
+	City       string     `json:"city"`
+	RegCountry string     `json:"reg_country,omitempty"`
+	RIR        string     `json:"rir,omitempty"`
+	Native     string     `json:"native,omitempty"` // native | broadcast | ""
+	Type       string     `json:"type"`
+	Risk       int        `json:"risk"`
+	RiskKnown  bool       `json:"risk_known"`
+	Proxy      bool       `json:"proxy"`
+	Blacklist  []string   `json:"blacklist"`
+	Checked    int        `json:"checked"`
+	Sources    []IPSource `json:"sources"`
 }
 
 // IPSource is one provider's verdict on the IP.
@@ -43,10 +48,10 @@ type IPSource struct {
 
 func (s IPSource) line() string {
 	if s.Skipped != "" {
-		return fmt.Sprintf("%-14s 跳过：%s\n", s.Name, s.Skipped)
+		return fmt.Sprintf("%-15s 跳过：%s\n", s.Name, s.Skipped)
 	}
 	if s.Error != "" {
-		return fmt.Sprintf("%-14s 查询失败：%s\n", s.Name, s.Error)
+		return fmt.Sprintf("%-15s 查询失败：%s\n", s.Name, s.Error)
 	}
 	var parts []string
 	if s.Type != "" {
@@ -60,7 +65,7 @@ func (s IPSource) line() string {
 	if s.Score != "" {
 		parts = append(parts, s.Score)
 	}
-	return fmt.Sprintf("%-14s %s\n", s.Name, strings.Join(parts, "  "))
+	return fmt.Sprintf("%-15s %s\n", s.Name, strings.Join(parts, "  "))
 }
 
 func flagIf(flags []string, cond bool, name string) []string {
@@ -123,24 +128,57 @@ func lookupIPMeta(ctx context.Context) (ip, asn, org, country, city string, err 
 	return "", "", "", "", "", err
 }
 
+func normCountry(c string) string {
+	c = strings.ToUpper(strings.TrimSpace(c))
+	if c == "UK" {
+		return "GB"
+	}
+	return c
+}
+
+func classifyNative(geoCountry, regCountry string) string {
+	g, reg := normCountry(geoCountry), normCountry(regCountry)
+	if g == "" || reg == "" || reg == "EU" {
+		return ""
+	}
+	if g == reg {
+		return "native"
+	}
+	return "broadcast"
+}
+
 func IPQuality(ctx context.Context, keys proto.IPQualityKeys, out func(string)) (*IPQualityResult, error) {
 	defer sharedCheckTransport.CloseIdleConnections()
 	ip, asn, org, country, city, err := lookupIPMeta(ctx)
 	if err != nil {
 		return nil, err
 	}
-	r := &IPQualityResult{IP: ip, ASN: asn, Org: org, Country: country, City: city}
+	r := &IPQualityResult{IP: ip, ASN: asn, Org: org, Country: normCountry(country), City: city}
 	out(fmt.Sprintf("IP %s  %s %s  %s %s\n", r.IP, r.Country, r.City, r.ASN, r.Org))
 
 	var (
-		pcOK         bool
-		ipapiIsType  string
-		ipapiIsProxy bool
-		iaISP        string
-		iaRev        string
-		iaHosting    bool
-		iaProxy      bool
-		mu           sync.Mutex
+		mu             sync.Mutex
+		pcOK           bool
+		pcType         string
+		pcRisk         int
+		pcProxy        bool
+		ipapiIsOK      bool
+		ipapiIsType    string
+		ipapiIsRIR     string
+		ipapiIsRisk    int
+		ipapiIsProxy   bool
+		abuseOK        bool
+		abuseScore     int
+		abuseProxy     bool
+		ip2locOK       bool
+		ip2locType     string
+		ip2locProxy    bool
+		iaISP          string
+		iaRev          string
+		iaHosting      bool
+		iaProxy        bool
+		rdapRegCountry string
+		rdapRIR        string
 	)
 
 	providers := []func(context.Context, string) IPSource{
@@ -148,17 +186,16 @@ func IPQuality(ctx context.Context, keys proto.IPQualityKeys, out func(string)) 
 			s, typ, risk, proxy := checkProxyCheck(ctx, ip)
 			mu.Lock()
 			if s.Error == "" {
-				pcOK = true
-				r.Type, r.Risk, r.Proxy = typ, risk, proxy
+				pcOK, pcType, pcRisk, pcProxy = true, typ, risk, proxy
 			}
 			mu.Unlock()
 			return s
 		},
 		func(ctx context.Context, ip string) IPSource {
-			s, proxy := checkIPAPIIs(ctx, ip, keys.IPAPIIs)
+			s, rir, risk, proxy := checkIPAPIIs(ctx, ip, keys.IPAPIIs)
 			mu.Lock()
 			if s.Error == "" && s.Skipped == "" {
-				ipapiIsType, ipapiIsProxy = s.Type, proxy
+				ipapiIsOK, ipapiIsType, ipapiIsRIR, ipapiIsRisk, ipapiIsProxy = true, s.Type, rir, risk, proxy
 			}
 			mu.Unlock()
 			return s
@@ -170,29 +207,90 @@ func IPQuality(ctx context.Context, keys proto.IPQualityKeys, out func(string)) 
 			mu.Unlock()
 			return s
 		},
+		func(ctx context.Context, ip string) IPSource {
+			s, score, proxy := checkAbuseIPDB(ctx, ip, keys.AbuseIPDB)
+			mu.Lock()
+			if s.Error == "" && s.Skipped == "" {
+				abuseOK, abuseScore, abuseProxy = true, score, proxy
+			}
+			mu.Unlock()
+			return s
+		},
+		func(ctx context.Context, ip string) IPSource {
+			s, typ, proxy := checkIP2Location(ctx, ip, keys.IP2Location)
+			mu.Lock()
+			if s.Error == "" && s.Skipped == "" {
+				ip2locOK, ip2locType, ip2locProxy = true, typ, proxy
+			}
+			mu.Unlock()
+			return s
+		},
 	}
+
 	r.Sources = make([]IPSource, len(providers))
 	var wg sync.WaitGroup
 	for i, p := range providers {
 		wg.Add(1)
 		go func(i int, p func(context.Context, string) IPSource) { defer wg.Done(); r.Sources[i] = p(ctx, r.IP) }(i, p)
 	}
-	wg.Add(1)
+	wg.Add(2)
 	go func() { defer wg.Done(); r.Blacklist, r.Checked = checkDNSBL(ctx, r.IP) }()
+	go func() {
+		defer wg.Done()
+		rc, rir := checkRDAP(ctx, r.IP)
+		mu.Lock()
+		rdapRegCountry, rdapRIR = rc, rir
+		mu.Unlock()
+	}()
 	wg.Wait()
 
 	r.ISP = iaISP
 	r.Reverse = iaRev
-	if !pcOK {
-		// Fall back to secondary sources when proxycheck.io is rate-limited or unreachable.
-		if ipapiIsType != "" {
-			r.Type = ipapiIsType
-		} else if iaHosting {
-			r.Type = "Hosting"
-		}
-		r.Proxy = ipapiIsProxy || iaProxy
+	r.RegCountry = normCountry(rdapRegCountry)
+	if rdapRIR != "" {
+		r.RIR = rdapRIR
+	} else if ipapiIsRIR != "" {
+		r.RIR = ipapiIsRIR
+	}
+	r.Native = classifyNative(r.Country, r.RegCountry)
+
+	// Pick best IP type with priority: proxycheck -> ip2location -> ipapi.is -> ip-api hosting.
+	switch {
+	case pcOK && pcType != "":
+		r.Type = pcType
+	case ip2locOK && ip2locType != "":
+		r.Type = ip2locType
+	case ipapiIsOK && ipapiIsType != "":
+		r.Type = ipapiIsType
+	case iaHosting:
+		r.Type = "Hosting"
 	}
 
+	// Composite risk score (0..100): take the strongest risk signal across authoritative sources + DNSBL hits.
+	maxRisk := 0
+	if pcOK {
+		r.RiskKnown = true
+		maxRisk = max(maxRisk, pcRisk)
+	}
+	if abuseOK {
+		r.RiskKnown = true
+		maxRisk = max(maxRisk, abuseScore)
+	}
+	if ipapiIsOK && ipapiIsRisk >= 0 {
+		r.RiskKnown = true
+		maxRisk = max(maxRisk, ipapiIsRisk)
+	}
+	if len(r.Blacklist) > 0 {
+		r.RiskKnown = true
+		maxRisk = min(100, max(maxRisk, len(r.Blacklist)*25))
+	}
+	r.Risk = maxRisk
+	r.Proxy = pcProxy || ipapiIsProxy || abuseProxy || ip2locProxy || iaProxy
+
+	if r.Native != "" {
+		lbl := map[string]string{"native": "原生 IP", "broadcast": "广播 IP"}[r.Native]
+		out(fmt.Sprintf("RDAP (%s)       %s（注册 %s / 定位 %s）\n", r.RIR, lbl, r.RegCountry, r.Country))
+	}
 	for _, s := range r.Sources {
 		out(s.line())
 	}
@@ -202,6 +300,84 @@ func IPQuality(ctx context.Context, keys proto.IPQualityKeys, out func(string)) 
 		out("黑名单 未检查（仅支持 IPv4）\n")
 	}
 	return r, nil
+}
+
+// checkRDAP queries the official IANA RDAP bootstrapper to get the IP's RIR registration country.
+func checkRDAP(ctx context.Context, ip string) (regCountry, rir string) {
+	var d struct {
+		Country string `json:"country"`
+		Port43  string `json:"port43"`
+		Links   []struct {
+			Href string `json:"href"`
+		} `json:"links"`
+		Entities []struct {
+			VCardArray []json.RawMessage `json:"vcardArray"`
+		} `json:"entities"`
+	}
+	err := getJSONHeaders(ctx, "https://rdap.org/ip/"+url.PathEscape(ip), map[string]string{
+		"Accept": "application/rdap+json, application/json",
+	}, &d)
+	if err != nil {
+		return "", ""
+	}
+	regCountry = normCountry(d.Country)
+	if regCountry == "" {
+		regCountry = extractRDAPVCardCountry(d.Entities)
+	}
+	rir = detectRIR(d.Port43, d.Links)
+	return regCountry, rir
+}
+
+func detectRIR(port43 string, links []struct {
+	Href string `json:"href"`
+}) string {
+	check := strings.ToLower(port43)
+	for _, l := range links {
+		check += " " + strings.ToLower(l.Href)
+	}
+	switch {
+	case strings.Contains(check, "arin"):
+		return "ARIN"
+	case strings.Contains(check, "ripe"):
+		return "RIPE"
+	case strings.Contains(check, "apnic"):
+		return "APNIC"
+	case strings.Contains(check, "lacnic"):
+		return "LACNIC"
+	case strings.Contains(check, "afrinic"):
+		return "AFRINIC"
+	}
+	return ""
+}
+
+func extractRDAPVCardCountry(entities []struct {
+	VCardArray []json.RawMessage `json:"vcardArray"`
+}) string {
+	for _, ent := range entities {
+		if len(ent.VCardArray) < 2 {
+			continue
+		}
+		var props [][]json.RawMessage
+		if json.Unmarshal(ent.VCardArray[1], &props) != nil {
+			continue
+		}
+		for _, prop := range props {
+			if len(prop) < 4 {
+				continue
+			}
+			var key string
+			if json.Unmarshal(prop[0], &key) != nil || key != "adr" {
+				continue
+			}
+			var params map[string]any
+			if json.Unmarshal(prop[1], &params) == nil {
+				if cc, ok := params["cc"].(string); ok && len(strings.TrimSpace(cc)) == 2 {
+					return normCountry(cc)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func checkProxyCheck(ctx context.Context, ip string) (s IPSource, typ string, risk int, proxy bool) {
@@ -231,15 +407,51 @@ func checkProxyCheck(ctx context.Context, ip string) (s IPSource, typ string, ri
 	return
 }
 
-// ipapi.is: detection flags require a free account key; skip when unconfigured.
-func checkIPAPIIs(ctx context.Context, ip, key string) (IPSource, bool) {
-	s := IPSource{Name: "ipapi.is"}
-	if key == "" {
-		s.Skipped = "未配置 API key"
-		return s, false
+// parseAbuserScore converts ipapi.is abuser_score strings (e.g. "0.0023 (Low)") to 0..100, or -1 if absent.
+func parseAbuserScore(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return -1
 	}
+	low := strings.ToLower(raw)
+	switch {
+	case strings.Contains(low, "very high"):
+		return 85
+	case strings.Contains(low, "high"):
+		return 65
+	case strings.Contains(low, "elevated"):
+		return 40
+	case strings.Contains(low, "very low"):
+		return 5
+	case strings.Contains(low, "low"):
+		return 15
+	}
+	numStr, _, _ := strings.Cut(raw, " ")
+	v, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
+		return -1
+	}
+	switch {
+	case v <= 0.0005:
+		return 5
+	case v <= 0.0025:
+		return 15
+	case v <= 0.01:
+		return 40
+	case v <= 0.05:
+		return 65
+	default:
+		return 85
+	}
+}
+
+// ipapi.is: works keyless (1,000 req/day per IP); optional API key increases reliability/quota.
+func checkIPAPIIs(ctx context.Context, ip, key string) (s IPSource, rir string, risk int, proxy bool) {
+	s.Name = "ipapi.is"
+	risk = -1
 	var d struct {
 		Error        string `json:"error"`
+		RIR          string `json:"rir"`
 		IsDatacenter bool   `json:"is_datacenter"`
 		IsVPN        bool   `json:"is_vpn"`
 		IsProxy      bool   `json:"is_proxy"`
@@ -251,27 +463,147 @@ func checkIPAPIIs(ctx context.Context, ip, key string) (IPSource, bool) {
 			Type        string `json:"type"`
 			AbuserScore string `json:"abuser_score"`
 		} `json:"company"`
+		ASN struct {
+			Type        string `json:"type"`
+			AbuserScore string `json:"abuser_score"`
+		} `json:"asn"`
 	}
-	q := url.Values{"q": {ip}, "key": {key}}
+	q := url.Values{"q": {ip}}
+	if key != "" {
+		q.Set("key", key)
+	}
 	if err := getJSON(ctx, "https://api.ipapi.is/?"+q.Encode(), &d); err != nil {
-		s.Error = errText(err)
-		return s, false
+		if key == "" && strings.Contains(err.Error(), "429") {
+			s.Error = "免 Key 额度已用完，可在设置填入免费 API Key"
+		} else {
+			s.Error = errText(err)
+		}
+		return
 	}
 	if d.Error != "" {
 		s.Error = d.Error
-		return s, false
+		return
 	}
+	rir = strings.ToUpper(strings.TrimSpace(d.RIR))
 	s.Type = d.Company.Type
+	if s.Type == "" {
+		s.Type = d.ASN.Type
+	}
 	for _, f := range []struct {
 		on   bool
 		name string
 	}{{d.IsDatacenter, "机房"}, {d.IsVPN, "VPN"}, {d.IsProxy, "代理"}, {d.IsTor, "Tor"}, {d.IsAbuser, "滥用"}, {d.IsMobile, "移动网络"}, {d.IsCrawler, "爬虫"}} {
 		s.Flags = flagIf(s.Flags, f.on, f.name)
 	}
-	if d.Company.AbuserScore != "" {
-		s.Score = "滥用分 " + d.Company.AbuserScore
+	abuserRaw := d.Company.AbuserScore
+	if abuserRaw == "" {
+		abuserRaw = d.ASN.AbuserScore
 	}
-	return s, d.IsProxy || d.IsVPN || d.IsTor
+	if abuserRaw != "" {
+		s.Score = "滥用分 " + abuserRaw
+		risk = parseAbuserScore(abuserRaw)
+	}
+	if d.IsAbuser && risk < 60 {
+		risk = 60
+	}
+	proxy = d.IsProxy || d.IsVPN || d.IsTor
+	return
+}
+
+// AbuseIPDB: authoritative crowd-sourced abuse reputation (1,000 req/day free key).
+func checkAbuseIPDB(ctx context.Context, ip, key string) (s IPSource, score int, proxy bool) {
+	s.Name = "AbuseIPDB"
+	if key == "" {
+		s.Skipped = "未配置 API Key（免费 1000 次/天）"
+		return
+	}
+	var resp struct {
+		Data struct {
+			AbuseConfidenceScore int    `json:"abuseConfidenceScore"`
+			TotalReports         int    `json:"totalReports"`
+			UsageType            string `json:"usageType"`
+			IsTor                bool   `json:"isTor"`
+		} `json:"data"`
+	}
+	u := "https://api.abuseipdb.com/api/v2/check?ipAddress=" + url.QueryEscape(ip) + "&maxAgeInDays=90"
+	err := getJSONHeaders(ctx, u, map[string]string{
+		"Key":    key,
+		"Accept": "application/json",
+	}, &resp)
+	if err != nil {
+		s.Error = errText(err)
+		return
+	}
+	score = resp.Data.AbuseConfidenceScore
+	s.Type = resp.Data.UsageType
+	s.Score = fmt.Sprintf("滥用置信 %d%%（%d 次举报）", score, resp.Data.TotalReports)
+	s.Flags = flagIf(s.Flags, resp.Data.IsTor, "Tor")
+	s.Flags = flagIf(s.Flags, score >= 25, "滥用")
+	proxy = resp.Data.IsTor
+	return
+}
+
+var ip2locUsageMap = map[string]string{
+	"DCH":     "机房 (DCH)",
+	"ISP":     "家宽 (ISP)",
+	"COM":     "商宽 (COM)",
+	"MOB":     "移动 (MOB)",
+	"ISP/MOB": "家宽/移动",
+	"CDN":     "CDN",
+	"EDU":     "教育网",
+	"GOV":     "政府机构",
+	"ORG":     "组织机构",
+}
+
+// IP2Location.io: commercial-grade usage_type & proxy detection (50,000 req/month free key).
+func checkIP2Location(ctx context.Context, ip, key string) (s IPSource, typ string, proxy bool) {
+	s.Name = "IP2Location.io"
+	if key == "" {
+		s.Skipped = "未配置 API Key（免费 5 万次/月）"
+		return
+	}
+	var d struct {
+		IsProxy   bool   `json:"is_proxy"`
+		UsageType string `json:"usage_type"`
+		Proxy     struct {
+			ProxyType string `json:"proxy_type"`
+			Threat    string `json:"threat"`
+		} `json:"proxy"`
+		Error struct {
+			ErrorMessage string `json:"error_message"`
+		} `json:"error"`
+	}
+	q := url.Values{"key": {key}, "ip": {ip}}
+	if err := getJSON(ctx, "https://api.ip2location.io/?"+q.Encode(), &d); err != nil {
+		s.Error = errText(err)
+		return
+	}
+	if d.Error.ErrorMessage != "" {
+		s.Error = d.Error.ErrorMessage
+		return
+	}
+	if mapped, ok := ip2locUsageMap[d.UsageType]; ok {
+		typ = mapped
+	} else {
+		typ = d.UsageType
+	}
+	s.Type = typ
+	s.Flags = flagIf(s.Flags, d.UsageType == "DCH", "机房")
+	s.Flags = flagIf(s.Flags, d.IsProxy, "代理")
+	switch strings.ToUpper(d.Proxy.ProxyType) {
+	case "VPN":
+		s.Flags = flagIf(s.Flags, true, "VPN")
+	case "TOR":
+		s.Flags = flagIf(s.Flags, true, "Tor")
+	case "RES":
+		s.Flags = flagIf(s.Flags, true, "住宅代理")
+	}
+	if d.Proxy.Threat != "" && d.Proxy.Threat != "-" {
+		s.Score = "威胁 " + d.Proxy.Threat
+		s.Flags = flagIf(s.Flags, true, "滥用")
+	}
+	proxy = d.IsProxy
+	return
 }
 
 // ip-api.com: free, no key, 45 req/min, HTTP only on the free tier.

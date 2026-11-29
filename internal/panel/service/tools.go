@@ -55,8 +55,13 @@ func (p *Panel) RunTool(serverID uint, tool string, args map[string]string) (uin
 	switch tool {
 	case "ip_quality":
 		// API keys go in the payload, which is never returned by the task API.
-		if k := p.SecretSetting("ipapi_is_key"); k != "" {
-			payload, _ = json.Marshal(proto.IPQualityKeys{IPAPIIs: k})
+		keys := proto.IPQualityKeys{
+			IPAPIIs:     p.SecretSetting("ipapi_is_key"),
+			AbuseIPDB:   p.SecretSetting("abuseipdb_key"),
+			IP2Location: p.SecretSetting("ip2location_key"),
+		}
+		if keys.IPAPIIs != "" || keys.AbuseIPDB != "" || keys.IP2Location != "" {
+			payload, _ = json.Marshal(keys)
 		}
 	case "diagnose":
 		for k, v := range p.DiagnoseArgs(serverID) {
@@ -271,7 +276,9 @@ func toolSummary(tool string, data []byte) string {
 	case "ip_quality":
 		var q struct {
 			Type      string
+			Native    string
 			Risk      int
+			RiskKnown *bool `json:"risk_known"`
 			Blacklist []string
 			Checked   int
 			Sources   []struct {
@@ -296,7 +303,7 @@ func toolSummary(tool string, data []byte) string {
 				failed++
 				continue
 			}
-			if s.Name == "proxycheck.io" {
+			if s.Name == "proxycheck.io" || s.Name == "AbuseIPDB" || s.Name == "ipapi.is" {
 				riskKnown = true
 			}
 			for _, f := range s.Flags {
@@ -305,6 +312,15 @@ func toolSummary(tool string, data []byte) string {
 					flags = append(flags, f)
 				}
 			}
+		}
+		if q.RiskKnown != nil {
+			riskKnown = *q.RiskKnown
+		}
+		switch q.Native {
+		case "native":
+			parts = append(parts, "原生 IP")
+		case "broadcast":
+			parts = append(parts, "广播 IP")
 		}
 		if q.Type != "" {
 			parts = append(parts, q.Type)

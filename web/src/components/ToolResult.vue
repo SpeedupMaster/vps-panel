@@ -44,9 +44,12 @@ const unlockCount = computed(() => arr.value.filter((it) => it.status === 'yes')
 
 // ---------- ip quality ----------
 // "机房" is expected for a VPS; these flags are what services actually block on.
-const riskyFlags = new Set(['代理', 'VPN', 'Tor', '滥用'])
+const riskyFlags = new Set(['代理', 'VPN', 'Tor', '滥用', '住宅代理'])
 const sourceRisky = (s) => s.flags?.some((f) => riskyFlags.has(f)) || (s.name === 'proxycheck.io' && d.value.risk >= 66)
-const riskKnown = computed(() => !d.value?.sources?.length || d.value.sources.some((s) => s.name === 'proxycheck.io' && !s.skipped && !s.error))
+const riskKnown = computed(() => {
+  if (typeof d.value?.risk_known === 'boolean') return d.value.risk_known
+  return !d.value?.sources?.length || d.value.sources.some((s) => ['proxycheck.io', 'AbuseIPDB', 'ipapi.is'].includes(s.name) && !s.skipped && !s.error)
+})
 const riskClass = (r) => (r >= 66 ? 'bad' : r >= 33 ? 'warn' : 'ok')
 const ipFlags = computed(() => [...new Set((d.value?.sources || []).flatMap((s) => s.flags || []))])
 
@@ -169,8 +172,13 @@ const netStatusRows = computed(() => {
   <!-- IP 质量 -->
   <div v-else-if="tool === 'ip_quality' && d.ip" class="res">
     <div class="stats">
+      <div v-if="d.native" class="stat">
+        <span class="s-label">IP 属性</span>
+        <span :class="['s-val', d.native === 'native' ? 'ok-text' : 'warn-text']">{{ d.native === 'native' ? '原生 IP' : '广播 IP' }}</span>
+        <span class="small muted mono">注册 {{ d.reg_country }} · 定位 {{ d.country }}</span>
+      </div>
       <div class="stat"><span class="s-label">IP 类型</span><span class="s-val">{{ d.type || '—' }}</span></div>
-      <div class="stat"><span class="s-label">风险分</span><span v-if="riskKnown" :class="['s-val', riskClass(d.risk) + '-text']">{{ d.risk }}<small> / 100</small></span><span v-else class="s-val muted">未知</span></div>
+      <div class="stat"><span class="s-label">综合风险分</span><span v-if="riskKnown" :class="['s-val', riskClass(d.risk) + '-text']">{{ d.risk }}<small> / 100</small></span><span v-else class="s-val muted">未知</span></div>
       <div class="stat"><span class="s-label">黑名单</span>
         <span v-if="d.checked" :class="['s-val', d.blacklist?.length ? 'bad-text' : 'ok-text']">{{ d.blacklist?.length || 0 }}<small> / {{ d.checked }}</small></span>
         <span v-else class="s-val muted small">仅支持 IPv4</span>
@@ -185,6 +193,7 @@ const netStatusRows = computed(() => {
       <span>ASN</span><span>{{ [d.asn, d.org].filter(Boolean).join(' · ') || '—' }}</span>
       <template v-if="d.isp && d.isp !== d.org"><span>ISP</span><span>{{ d.isp }}</span></template>
       <template v-if="d.reverse"><span>反向解析</span><span class="mono small">{{ d.reverse }}</span></template>
+      <template v-if="d.rir || d.reg_country"><span>注册局 / 注册国</span><span class="mono">{{ [d.rir, d.reg_country].filter(Boolean).join(' · ') }}</span></template>
       <span>位置</span><span>{{ [d.country, d.city].filter(Boolean).join(' ') || '—' }}</span>
       <template v-if="d.blacklist?.length"><span>命中黑名单</span><span class="bad-text">{{ d.blacklist.join('、') }}</span></template>
     </div>
@@ -194,7 +203,7 @@ const netStatusRows = computed(() => {
         <tbody>
           <tr v-for="s in d.sources" :key="s.name">
             <td class="nowrap">{{ s.name }}</td>
-            <td v-if="s.skipped" class="muted small">跳过：{{ s.skipped }}{{ s.name === 'ipapi.is' ? '（在「设置 → Agent 与探测」填写）' : '' }}</td>
+            <td v-if="s.skipped" class="muted small">跳过：{{ s.skipped }}{{ /API Key/i.test(s.skipped) ? '（在「设置 → Agent 与探测」选填）' : '' }}</td>
             <td v-else-if="s.error" class="warn-text small">查询失败：{{ s.error }}</td>
             <td v-else :class="sourceRisky(s) ? 'bad-text' : ''">{{ [s.type, ...(s.flags || []), s.score].filter(Boolean).join(' · ') || '无标记' }}</td>
           </tr>

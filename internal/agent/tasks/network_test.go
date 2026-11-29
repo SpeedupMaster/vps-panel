@@ -76,6 +76,22 @@ func TestParseIperfJSONAndDNSBLAndChatGPT(t *testing.T) {
 	if st, _ := chatGPTVerdict(200, "ok", 200, "ok"); st != "yes" {
 		t.Fatalf("chatGPT ok = %q, want yes", st)
 	}
+
+	if got := classifyNative("US", "US"); got != "native" {
+		t.Fatalf("classifyNative(US, US) = %q, want native", got)
+	}
+	if got := classifyNative("US", "GB"); got != "broadcast" {
+		t.Fatalf("classifyNative(US, GB) = %q, want broadcast", got)
+	}
+	if got := classifyNative("DE", "EU"); got != "" {
+		t.Fatalf("classifyNative(DE, EU) = %q, want empty", got)
+	}
+	if got := parseAbuserScore("0.0002 (Very Low)"); got != 5 {
+		t.Fatalf("parseAbuserScore Very Low = %d, want 5", got)
+	}
+	if got := parseAbuserScore("0.08 (Very High)"); got != 85 {
+		t.Fatalf("parseAbuserScore Very High = %d, want 85", got)
+	}
 }
 
 func TestGeminiVerdict(t *testing.T) {
